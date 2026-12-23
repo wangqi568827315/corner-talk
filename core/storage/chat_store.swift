@@ -114,6 +114,18 @@ actor ChatStore {
                 END;
                 """)
         }
+        migrator.registerMigration("v3_web_search") { db in
+            try db.alter(table: "models") { t in
+                t.add(column: "supportsTools", .boolean).notNull().defaults(to: true)
+            }
+            try db.alter(table: "conversations") { t in
+                t.add(column: "webSearchEnabled", .boolean).notNull().defaults(to: false)
+            }
+            try db.alter(table: "messages") { t in
+                t.add(column: "sources", .text).notNull().defaults(to: "[]")
+                t.add(column: "searchQueries", .text).notNull().defaults(to: "[]")
+            }
+        }
         try migrator.migrate(database)
         try database.write { db in
             try db.execute(sql: "UPDATE messages SET status = 'interrupted', error = ? WHERE status = 'generating'",

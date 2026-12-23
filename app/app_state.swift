@@ -20,11 +20,19 @@ final class AppState {
     var isLoading = true
     var isSwitchingConversation = false
     var activeConversationID: String?
+    var liveSearchStatus: String?
     var notice: String?
     var focusRequest = 0
     var searchFocusRequest = 0
     var modelMenuRequest = 0
     var settingsTabRequest: String?
+    var webSearchSettings: WebSearchSettings = AppState.loadWebSearchSettings() {
+        didSet {
+            AppState.persistWebSearchSettings(webSearchSettings)
+            refreshWebSearchKeyStatus()
+        }
+    }
+    var webSearchKeyConfigured = false
     var theme: TalkTheme = TalkTheme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .aurora {
         didSet {
             UserDefaults.standard.set(theme.rawValue, forKey: "theme")
@@ -51,6 +59,7 @@ final class AppState {
     var onThemeChange: (() -> Void)?
     @ObservationIgnored let attachmentStore = AttachmentStore.shared
     @ObservationIgnored private let client = ChatClient()
+    @ObservationIgnored private let webSearchClient = WebSearchClient()
     @ObservationIgnored private var store: ChatStore?
     @ObservationIgnored private var generation: Task<Void, Never>?
     @ObservationIgnored private var draftTask: Task<Void, Never>?
@@ -68,6 +77,12 @@ final class AppState {
     var contextUsage: ContextUsage { ContextBuilder.inspect(messages: messages, draft: draft) }
     var thinkingEnabled: Bool {
         (selectedConversation?.thinkingEnabled ?? false) && (selectedModel?.supportsThinking ?? false)
+    }
+    var webSearchEnabled: Bool {
+        selectedConversation?.webSearchEnabled ?? false
+    }
+    var webSearchNeedsKey: Bool {
+        webSearchSettings.provider.requiresAPIKey && !webSearchKeyConfigured
     }
     var filteredConversations: [ConversationRecord] {
         let needle = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -91,6 +106,7 @@ final class AppState {
     }
 
     func load() async {
+        refreshWebSearchKeyStatus()
         do {
             let store = try await Task.detached { try ChatStore() }.value
             self.store = store
@@ -232,6 +248,60 @@ final class AppState {
         conversation.thinkingEnabled.toggle()
         do { try await store.saveConversation(conversation); try await reload() }
         catch { notice = error.localizedDescription }
+    }
+
+    func toggleWebSearch() async {
+        guard !isCurrentGenerating, var conversation = selectedConversation, let store else { return }
+        conversation.webSearchEnabled.toggle()
+        do { try await store.saveConversation(conversation); try await reload() }
+        catch { notice = error.localizedDescription }
+    }
+
+    func refreshWebSearchKeyStatus() {
+        let ref = webSearchSettings.provider.keyReference
+        let existing = (try? KeychainStore.read(ref)) ?? nil
+        webSearchKeyConfigured = existing?.isEmpty == false
+    }
+
+    func saveWebSearchSettings(_ settings: WebSearchSettings, key: String, removeKey: Bool = false) throws {
+        var clean = settings
+        clean.customBaseURL = clean.customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean.maxResults = clean.clampedMaxResults
+        _ = try WebSearchClient.endpoint(for: clean.provider, customBaseURL: clean.customBaseURL)
+        if removeKey {
+            try KeychainStore.remove(clean.provider.keyReference)
+        } else {
+            let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                try KeychainStore.save(trimmed, reference: clean.provider.keyReference)
+            }
+        }
+        webSearchSettings = clean
+        refreshWebSearchKeyStatus()
+    }
+
+    func testWebSearchConnection(settings: WebSearchSettings, pendingKey: String) async throws -> (latencyMS: Int, count: Int) {
+        let trimmed = pendingKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = try KeychainStore.read(settings.provider.keyReference)
+        let key = trimmed.isEmpty ? saved : trimmed
+        if settings.provider.requiresAPIKey, (key == nil || key?.isEmpty == true) {
+            throw SettingsError.missingKey(settings.provider.title)
+        }
+        return try await webSearchClient.testConnection(settings: settings, key: key)
+    }
+
+    private static func loadWebSearchSettings() -> WebSearchSettings {
+        guard let data = UserDefaults.standard.data(forKey: "webSearchSettings"),
+              let decoded = try? JSONDecoder().decode(WebSearchSettings.self, from: data) else {
+            return WebSearchSettings()
+        }
+        return decoded
+    }
+
+    private static func persistWebSearchSettings(_ settings: WebSearchSettings) {
+        if let data = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(data, forKey: "webSearchSettings")
+        }
     }
 
     func insertContextDivider() async {
@@ -492,6 +562,22 @@ final class AppState {
         return true
     }
 
+    private func confirmWebSearch(_ settings: WebSearchSettings) -> Bool {
+        if WebSearchClient.isLocalEndpoint(for: settings) { return true }
+        let consentID = "websearch|\(settings.provider.rawValue)|\(settings.effectiveBaseURL)"
+        var approved = UserDefaults.standard.stringArray(forKey: "approvedSearchEndpoints") ?? []
+        if approved.contains(consentID) { return true }
+        let alert = NSAlert()
+        alert.messageText = "通过 \(settings.provider.title) 联网搜索？"
+        alert.informativeText = "搜索地址：\(settings.effectiveBaseURL)\n\n本次提问或模型生成的检索词将发送给该搜索引擎，可能会消耗对应的搜索 API 额度。检索来源将随聊天记录以明文保存在本机。"
+        alert.addButton(withTitle: "同意并继续")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        approved.append(consentID)
+        UserDefaults.standard.set(approved, forKey: "approvedSearchEndpoints")
+        return true
+    }
+
     func editAndResend(userMessage: MessageRecord, newContent: String) {
         let trimmed = newContent.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isGenerating, !isSwitchingConversation, !isLoading,
@@ -553,12 +639,26 @@ final class AppState {
                 || activeHistory.contains { $0.role == .user && !$0.attachments.isEmpty }
             if hasAnyImage && !model.supportsVision { throw ChatError.visionUnsupported }
             let resolver: (MessageAttachment) -> String? = { [attachmentStore] in attachmentStore.dataURI(for: $0) }
-            let context = try ContextBuilder.build(messages: historySource, input: input,
-                                                   attachments: currentAttachments, dataURIResolver: resolver)
             let useThinking = conversation.thinkingEnabled && model.supportsThinking
-            let request = try ChatClient.request(provider: provider, model: model, key: key,
-                                                 messages: context, thinkingEnabled: useThinking)
+            let useWebSearch = conversation.webSearchEnabled
+            let searchSettings = webSearchSettings
+            var searchKey: String?
+            if useWebSearch {
+                _ = try WebSearchClient.endpoint(for: searchSettings.provider, customBaseURL: searchSettings.customBaseURL)
+                searchKey = try KeychainStore.read(searchSettings.provider.keyReference)
+                if searchSettings.provider.requiresAPIKey, (searchKey == nil || searchKey?.isEmpty == true) {
+                    notice = "请先在「设置 -> 联网」中配置 \(searchSettings.provider.title) 的 API Key。"
+                    openSettings(tab: "search")
+                    return
+                }
+            }
+            // 先校验上下文长度与请求构造，确保不合法时在入库前即报错。
+            let baseContext = try ContextBuilder.build(messages: historySource, input: input,
+                                                       attachments: currentAttachments, dataURIResolver: resolver)
+            _ = try ChatClient.request(provider: provider, model: model, key: key,
+                                       messages: baseContext, thinkingEnabled: useThinking)
             guard confirmSending(provider) else { return }
+            if useWebSearch { guard confirmWebSearch(searchSettings) else { return } }
             let turnID = retry?.turnID ?? resentUser?.turnID ?? UUID().uuidString
             let user: MessageRecord?
             if retry == nil && resentUser == nil {
@@ -570,6 +670,7 @@ final class AppState {
                 status: .generating, providerID: provider.id, modelID: model.id, actualModel: model.modelID)
             answer.content = ""; answer.reasoning = ""; answer.error = nil
             answer.finishReason = nil; answer.totalTokens = nil; answer.status = .generating
+            answer.sources = []; answer.searchQueries = []
             conversation.updatedAt = Date()
             if !messages.contains(where: { $0.role == .user }) {
                 let rawTitle = input.isEmpty ? "图片对话" : input
@@ -581,34 +682,44 @@ final class AppState {
                 draftAttachmentsByConversation[conversation.id] = []
             }
             activeConversationID = conversation.id
+            liveSearchStatus = nil
             liveMessage = answer
             if let user { messages.append(user) }
             display(answer)
             let savedConversation = conversation
             let initialAnswer = answer
+            let resolvedModel = model
+            let capturedSearchKey = searchKey
             generation = Task {
                 var answer = initialAnswer
+                defer { liveSearchStatus = nil }
                 do {
                     try await store.beginTurn(conversation: savedConversation, user: user, assistant: answer)
                     try await reload()
                     try Task.checkCancellation()
-                    var renderedAt = Date.distantPast
-                    var savedAt = Date()
-                    for try await event in client.stream(request) {
-                        try Task.checkCancellation()
-                        switch event {
-                        case .text(let text): answer.content += text
-                        case .reasoning(let text): answer.reasoning += text
-                        case .finish(let reason): answer.finishReason = reason
-                        case .usage(let tokens): answer.totalTokens = tokens
-                        case .done: break
-                        }
-                        let now = Date()
-                        if now.timeIntervalSince(renderedAt) >= 0.04 {
-                            liveMessage = answer; display(answer); renderedAt = now
-                        }
-                        if now.timeIntervalSince(savedAt) >= 0.7 {
-                            try await store.saveMessage(answer); savedAt = now
+                    if !useWebSearch {
+                        let request = try ChatClient.request(provider: provider, model: resolvedModel, key: key,
+                                                             messages: baseContext, thinkingEnabled: useThinking)
+                        _ = try await consumeStream(request, answer: &answer, store: store, accumulatedTokens: 0)
+                    } else {
+                        let preferTools = searchSettings.triggerMode == .toolCall
+                            || (searchSettings.triggerMode == .auto && resolvedModel.supportsTools)
+                        if preferTools {
+                            try await runToolSearchFlow(
+                                provider: provider, model: resolvedModel, key: key,
+                                historySource: historySource, input: input,
+                                currentAttachments: currentAttachments, resolver: resolver,
+                                thinkingEnabled: useThinking, searchSettings: searchSettings,
+                                searchKey: capturedSearchKey, answer: &answer, store: store
+                            )
+                        } else {
+                            try await runPreSearchFlow(
+                                provider: provider, model: resolvedModel, key: key,
+                                historySource: historySource, input: input,
+                                currentAttachments: currentAttachments, resolver: resolver,
+                                thinkingEnabled: useThinking, searchSettings: searchSettings,
+                                searchKey: capturedSearchKey, answer: &answer, store: store
+                            )
                         }
                     }
                     try Task.checkCancellation()
@@ -622,6 +733,7 @@ final class AppState {
                         answer.error = Self.friendlyError(error)
                     }
                 }
+                liveSearchStatus = nil
                 liveMessage = answer
                 display(answer)
                 do { try await store.saveMessage(answer); try await reload() }
@@ -630,6 +742,169 @@ final class AppState {
                 liveMessage = nil; activeConversationID = nil; generation = nil
             }
         } catch { notice = error.localizedDescription }
+    }
+
+    private struct StreamStepResult {
+        var text: String
+        var toolCalls: [WireToolCall]
+        var finishReason: String?
+        var tokens: Int?
+    }
+
+    private func consumeStream(_ request: URLRequest, answer: inout MessageRecord,
+                               store: ChatStore, accumulatedTokens: Int) async throws -> StreamStepResult {
+        var renderedAt = Date.distantPast
+        var savedAt = Date()
+        var stepText = ""
+        var stepTokens: Int?
+        var stepFinish: String?
+        var accumulator = ToolCallAccumulator()
+        for try await event in client.stream(request) {
+            try Task.checkCancellation()
+            switch event {
+            case .text(let text):
+                stepText += text
+                answer.content += text
+            case .reasoning(let text):
+                answer.reasoning += text
+            case .toolCall(let delta):
+                accumulator.append(delta)
+            case .finish(let reason):
+                stepFinish = reason
+                answer.finishReason = reason
+            case .usage(let tokens):
+                stepTokens = tokens
+                answer.totalTokens = accumulatedTokens + tokens
+            case .done: break
+            }
+            let now = Date()
+            if now.timeIntervalSince(renderedAt) >= 0.04 {
+                liveMessage = answer; display(answer); renderedAt = now
+            }
+            if now.timeIntervalSince(savedAt) >= 0.7 {
+                try await store.saveMessage(answer); savedAt = now
+            }
+        }
+        return StreamStepResult(text: stepText, toolCalls: accumulator.finalize(),
+                                finishReason: stepFinish, tokens: stepTokens)
+    }
+
+    private func mergeSources(_ incoming: [WebSearchSource], query: String, into answer: inout MessageRecord) {
+        if !query.isEmpty && !answer.searchQueries.contains(query) {
+            answer.searchQueries.append(query)
+        }
+        var seen = Set(answer.sources.map(\.url))
+        for item in incoming where seen.insert(item.url).inserted {
+            answer.sources.append(item)
+        }
+    }
+
+    private func runPreSearchFlow(
+        provider: ProviderRecord, model: ModelRecord, key: String?,
+        historySource: [MessageRecord], input: String,
+        currentAttachments: [MessageAttachment], resolver: @escaping (MessageAttachment) -> String?,
+        thinkingEnabled: Bool, searchSettings: WebSearchSettings,
+        searchKey: String?, answer: inout MessageRecord, store: ChatStore
+    ) async throws {
+        let rawQuery = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let searchQuery = String(rawQuery.prefix(240))
+        var userAddition: String?
+        if !searchQuery.isEmpty {
+            let preview = searchQuery.count > 26 ? String(searchQuery.prefix(26)) + "…" : searchQuery
+            liveSearchStatus = "正在搜索「\(preview)」…"
+            let found = try await webSearchClient.search(query: searchQuery, settings: searchSettings, key: searchKey)
+            try Task.checkCancellation()
+            mergeSources(found, query: searchQuery, into: &answer)
+            liveSearchStatus = nil
+            liveMessage = answer
+            display(answer)
+            try await store.saveMessage(answer)
+            userAddition = ContextBuilder.formatSearchResults(query: searchQuery, sources: found)
+        }
+        let context = try ContextBuilder.build(
+            messages: historySource, input: input, attachments: currentAttachments,
+            systemAddition: ContextBuilder.webSearchSystemAddition(usesTools: false),
+            currentUserAddition: userAddition,
+            dataURIResolver: resolver
+        )
+        let request = try ChatClient.request(provider: provider, model: model, key: key,
+                                             messages: context, thinkingEnabled: thinkingEnabled)
+        _ = try await consumeStream(request, answer: &answer, store: store, accumulatedTokens: 0)
+    }
+
+    private func runToolSearchFlow(
+        provider: ProviderRecord, model: ModelRecord, key: String?,
+        historySource: [MessageRecord], input: String,
+        currentAttachments: [MessageAttachment], resolver: @escaping (MessageAttachment) -> String?,
+        thinkingEnabled: Bool, searchSettings: WebSearchSettings,
+        searchKey: String?, answer: inout MessageRecord, store: ChatStore
+    ) async throws {
+        var workingMessages = try ContextBuilder.build(
+            messages: historySource, input: input, attachments: currentAttachments,
+            systemAddition: ContextBuilder.webSearchSystemAddition(usesTools: true),
+            dataURIResolver: resolver
+        )
+        let maxToolRounds = 3
+        var totalTokens = 0
+        for round in 0...maxToolRounds {
+            try Task.checkCancellation()
+            let toolsForRound: [WireTool]? = round < maxToolRounds ? [.webSearch] : nil
+            let request = try ChatClient.request(
+                provider: provider, model: model, key: key,
+                messages: workingMessages, thinkingEnabled: thinkingEnabled,
+                tools: toolsForRound
+            )
+            let step: StreamStepResult
+            do {
+                step = try await consumeStream(request, answer: &answer, store: store, accumulatedTokens: totalTokens)
+            } catch ChatError.http(let code)
+                where (code == 400 || code == 422) && round == 0 && searchSettings.triggerMode == .auto
+                    && answer.content.isEmpty && answer.sources.isEmpty {
+                // 模型或兼容服务商不接受 tools 参数时，在智能模式下自动降级为前置搜索。
+                try await runPreSearchFlow(
+                    provider: provider, model: model, key: key,
+                    historySource: historySource, input: input,
+                    currentAttachments: currentAttachments, resolver: resolver,
+                    thinkingEnabled: thinkingEnabled, searchSettings: searchSettings,
+                    searchKey: searchKey, answer: &answer, store: store
+                )
+                return
+            }
+            if let used = step.tokens { totalTokens += used }
+            if step.toolCalls.isEmpty { return }
+            workingMessages.append(WireMessage(assistantToolCalls: step.toolCalls, content: step.text))
+            for call in step.toolCalls {
+                try Task.checkCancellation()
+                guard call.function.name == WireTool.webSearch.function.name else {
+                    workingMessages.append(WireMessage(
+                        toolCallID: call.id, name: call.function.name,
+                        content: "不支持的工具：\(call.function.name)"
+                    ))
+                    continue
+                }
+                let query = WebSearchClient.parseToolQuery(from: call.function.arguments, fallback: input)
+                let preview = query.count > 26 ? String(query.prefix(26)) + "…" : query
+                liveSearchStatus = "正在搜索「\(preview)」…"
+                do {
+                    let found = try await webSearchClient.search(query: query, settings: searchSettings, key: searchKey)
+                    try Task.checkCancellation()
+                    mergeSources(found, query: query, into: &answer)
+                    liveMessage = answer
+                    display(answer)
+                    try await store.saveMessage(answer)
+                    let formatted = ContextBuilder.formatSearchResults(query: query, sources: found)
+                    workingMessages.append(WireMessage(toolCallID: call.id, name: call.function.name, content: formatted))
+                } catch let error as ChatError {
+                    if case .searchAuthFailed = error { throw error }
+                    if case .searchRateLimited = error { throw error }
+                    workingMessages.append(WireMessage(
+                        toolCallID: call.id, name: call.function.name,
+                        content: "搜索失败：\(error.localizedDescription)"
+                    ))
+                }
+            }
+            liveSearchStatus = nil
+        }
     }
 
     static func friendlyError(_ error: Error) -> String {
@@ -655,6 +930,7 @@ final class AppState {
         draftAttachments.removeAll()
         draftAttachmentsByConversation.removeAll()
         client.session.invalidateAndCancel()
+        webSearchClient.session.invalidateAndCancel()
     }
 }
 

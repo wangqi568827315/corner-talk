@@ -27,6 +27,52 @@ struct CoreChecks {
         try require(try parser.feed(Data("data: 一\ndata: 二\n\n".utf8)) == ["一\n二"], "多 data 行合并")
         try require(try CompletionChunk.events(from: "{\"choices\":[{\"delta\":{\"reasoning\":\"思路\"}}]}") == [.reasoning("思路")], "兼容 reasoning 思考字段")
         try require(try CompletionChunk.events(from: "{\"choices\":[],\"usage\":{\"total_tokens\":8}}") == [.usage(8)], "API 用量解析")
+        let toolChunk1 = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"Swift\"}}]}}]}"
+        let toolChunk2 = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\" 6\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}"
+        var acc = ToolCallAccumulator()
+        for payload in [toolChunk1, toolChunk2] {
+            for event in try CompletionChunk.events(from: payload) {
+                if case .toolCall(let delta) = event { acc.append(delta) }
+            }
+        }
+        let finalizedTools = acc.finalize()
+        try require(finalizedTools.count == 1
+                    && finalizedTools[0].id == "call_1"
+                    && finalizedTools[0].function.name == "web_search"
+                    && WebSearchClient.parseToolQuery(from: finalizedTools[0].function.arguments) == "Swift 6",
+                    "流式 tool_calls 增量解析与参数聚合")
+        let toolReq = try ChatClient.request(provider: ProviderRecord(id: "p", kind: .custom, name: "P", baseURL: "https://example.com/v1"),
+                                             model: ModelRecord(providerID: "p", name: "M", modelID: "m", supportsThinking: false),
+                                             key: "k",
+                                             messages: [WireMessage(assistantToolCalls: finalizedTools),
+                                                        WireMessage(toolCallID: "call_1", name: "web_search", content: "结果")],
+                                             tools: [.webSearch])
+        let toolBody = try JSONSerialization.jsonObject(with: toolReq.httpBody!) as! [String: Any]
+        try require((toolBody["tool_choice"] as? String) == "auto" && (toolBody["tools"] as? [[String: Any]])?.count == 1,
+                    "请求编码 tools 与 tool_choice")
+        try require(try WebSearchClient.endpoint(for: .searxng, customBaseURL: "http://localhost:8080").absoluteString == "http://localhost:8080/search", "SearXNG 自动补全 /search 路径")
+        do { _ = try WebSearchClient.endpoint(for: .tavily, customBaseURL: "http://example.com/search"); throw CheckFailure(title: "搜索公网 HTTP") }
+        catch is ChatError { }
+        try require(true, "搜索端点拒绝公网 HTTP")
+        let tavilyJSON = Data("{\"results\":[{\"title\":\"Swift 官网\",\"url\":\"https://www.swift.org\",\"content\":\"Swift 编程语言\"}]}".utf8)
+        let bochaJSON = Data("{\"data\":{\"webPages\":{\"value\":[{\"name\":\"博查结果\",\"url\":\"https://example.com/a\",\"summary\":\"摘要内容\"}]}}}".utf8)
+        let braveJSON = Data("{\"web\":{\"results\":[{\"title\":\"Brave 结果\",\"url\":\"https://example.com/b\",\"description\":\"描述\"}]}}".utf8)
+        let serperJSON = Data("{\"organic\":[{\"title\":\"Serper 结果\",\"link\":\"https://example.com/c\",\"snippet\":\"片段\"}]}".utf8)
+        let searxJSON = Data("{\"results\":[{\"title\":\"SearX 结果\",\"url\":\"https://example.com/d\",\"content\":\"内容\"}]}".utf8)
+        let parsedTavily = try WebSearchClient.parseResults(data: tavilyJSON, provider: .tavily, query: "swift", limit: 5)
+        let parsedBocha = try WebSearchClient.parseResults(data: bochaJSON, provider: .bocha, query: "q", limit: 5)
+        let parsedBrave = try WebSearchClient.parseResults(data: braveJSON, provider: .brave, query: "q", limit: 5)
+        let parsedSerper = try WebSearchClient.parseResults(data: serperJSON, provider: .serper, query: "q", limit: 5)
+        let parsedSearx = try WebSearchClient.parseResults(data: searxJSON, provider: .searxng, query: "q", limit: 5)
+        try require(parsedTavily.first?.domain == "swift.org"
+                    && parsedBocha.first?.snippet == "摘要内容"
+                    && parsedBrave.first?.title == "Brave 结果"
+                    && parsedSerper.first?.url == "https://example.com/c"
+                    && parsedSearx.first?.title == "SearX 结果",
+                    "五种搜索引擎响应解析与域名提取")
+        let formattedSearch = ContextBuilder.formatSearchResults(query: "swift", sources: parsedTavily)
+        try require(formattedSearch.contains("Swift 官网") && formattedSearch.contains("https://www.swift.org"),
+                    "搜索结果上下文格式化")
         try require(try ChatClient.endpoint("https://ark.cn-beijing.volces.com/api/v3/").path == "/api/v3/chat/completions", "保留方舟 Base URL 路径")
         try require(try ChatClient.endpoint("http://localhost:11434/v1").absoluteString == "http://localhost:11434/v1/chat/completions", "本机 localhost 允许 HTTP")
         try require(try ChatClient.endpoint("http://127.0.0.1:1234/v1/").absoluteString == "http://127.0.0.1:1234/v1/chat/completions", "本机 127.0.0.1 允许 HTTP")
@@ -96,8 +142,11 @@ struct CoreChecks {
         let recoveredSnapshot = try await reopened.snapshot()
         try require(recovered.last?.status == .interrupted && recoveredSnapshot.conversations.first?.draft == "草稿", "重启恢复草稿并标记中断")
         answer.status = .complete; answer.content = "重试成功，关于 Actor 隔离机制说明"; answer.reasoning = "先检查并发域"
+        answer.sources = parsedTavily; answer.searchQueries = ["swift"]
         try await reopened.beginTurn(conversation: conversation, user: nil, assistant: answer)
-        try require(try await reopened.messages(for: conversation.id).count == 2, "重试替换原回答，不重复插入用户消息")
+        let savedMessages = try await reopened.messages(for: conversation.id)
+        try require(savedMessages.count == 2 && savedMessages.last?.sources.first?.domain == "swift.org"
+                    && savedMessages.last?.searchQueries == ["swift"], "重试替换原回答并持久化联网来源")
         let ftsHits = try await reopened.searchConversations(query: "Actor")
         let shortHits = try await reopened.searchConversations(query: "报错")
         try require(ftsHits.first?.conversationID == conversation.id && ftsHits.first?.snippet != nil && shortHits.first?.conversationID == conversation.id, "FTS5 长词与中文短词全文搜索")
@@ -108,7 +157,9 @@ struct CoreChecks {
         let orderedConvs = try await reopened.snapshot().conversations
         try require(orderedConvs.first?.id == conversation.id, "置顶会话排在最前")
         let exported = MarkdownExporter.export(conversation: conversation, messages: try await reopened.messages(for: conversation.id))
-        try require(exported.contains("# \(conversation.title)") && exported.contains("<summary>深度思考</summary>") && exported.contains("Actor 隔离机制"), "Markdown 导出含思考折叠块")
+        try require(exported.contains("# \(conversation.title)") && exported.contains("<summary>深度思考</summary>")
+                    && exported.contains("<summary>参考来源（1）</summary>") && exported.contains("https://www.swift.org")
+                    && exported.contains("Actor 隔离机制"), "Markdown 导出含思考与参考来源折叠块")
         let custom = ProviderRecord(id: "custom-local", kind: .custom, name: "本机 Ollama", baseURL: "http://localhost:11434/v1")
         try await reopened.saveProvider(custom)
         let deletedCustom = try await reopened.deleteProvider("custom-local")
@@ -300,6 +351,10 @@ struct CoreChecks {
         do { _ = try await client.testConnection(provider: badProvider, model: testModel, key: "k"); throw CheckFailure(title: "测试连接 401") }
         catch is ChatError { }
         try require(true, "测试连接 401 错误映射")
+        let searchClient = WebSearchClient(session: session)
+        let searchSettings = WebSearchSettings(provider: .tavily, customBaseURL: "https://cornertalk.unit.test/websearch", maxResults: 3)
+        let searchOutcome = try await searchClient.testConnection(settings: searchSettings, key: "unit-key")
+        try require(searchOutcome.latencyMS >= 1 && searchOutcome.count == 1, "URLProtocol 联网搜索测试连接与解析链路")
     }
 
     static func v1MigrationCheck() async throws {
@@ -330,11 +385,14 @@ struct CoreChecks {
         try require(snap.conversations.first?.id == "legacy-conv"
                     && snap.conversations.first?.isPinned == false
                     && snap.conversations.first?.thinkingEnabled == false
+                    && snap.conversations.first?.webSearchEnabled == false
                     && snap.models.first?.supportsVision == false
+                    && snap.models.first?.supportsTools == true
                     && snap.prompts.count == 4
                     && msgs.first?.attachments.isEmpty == true
+                    && msgs.first?.sources.isEmpty == true
                     && hits.first?.conversationID == "legacy-conv",
-                    "v1 旧库无缝升级至 v2_enhancements 并回填 FTS5")
+                    "v1 旧库无缝升级至 v3_web_search 并回填 FTS5")
     }
 }
 
@@ -351,6 +409,13 @@ final class CheckProtocol: URLProtocol, @unchecked Sendable {
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}".utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        if mode == "websearch" {
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data("{\"results\":[{\"title\":\"CornerTalk Docs\",\"url\":\"https://example.com/docs\",\"content\":\"本地优先桌面助手\"}]}".utf8))
             client?.urlProtocolDidFinishLoading(self)
             return
         }

@@ -238,6 +238,8 @@ struct ChatView: View {
             .onChange(of: state.messages.count) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
             .onChange(of: state.messages.last?.content) { _, _ in if bottomVisible { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: state.messages.last?.reasoning) { _, _ in if bottomVisible { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: state.messages.last?.sources.count) { _, _ in if bottomVisible { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: state.liveSearchStatus) { _, _ in if bottomVisible { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: state.selectedID) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
             .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
         }
@@ -257,10 +259,16 @@ struct MessageView: View {
     var onEditUserMessage: (MessageRecord) -> Void
     @State private var hovering = false
     @State private var reasoningExpanded: Bool?
+    @State private var sourcesExpanded = false
 
     private var isReasoningOpen: Bool {
         if let reasoningExpanded { return reasoningExpanded }
         return message.status == .generating && message.content.isEmpty
+    }
+
+    private var activeSearchStatus: String? {
+        guard message.status == .generating, state.isCurrentGenerating else { return nil }
+        return state.liveSearchStatus
     }
 
     var body: some View {
@@ -335,8 +343,18 @@ struct MessageView: View {
                 .opacity(hovering ? 1 : 0)
                 .animation(.easeOut(duration: 0.12), value: hovering)
             } else {
+                if let searchStatus = activeSearchStatus {
+                    HStack(spacing: 7) {
+                        ProgressView().controlSize(.mini)
+                        Image(systemName: "globe").font(.system(size: 10)).foregroundStyle(state.theme.ink)
+                        Text(searchStatus).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(state.theme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+                }
+                if !message.sources.isEmpty || !message.searchQueries.isEmpty { sourcesCard }
                 if !message.reasoning.isEmpty { reasoningCard }
-                if message.content.isEmpty && message.reasoning.isEmpty && message.status == .generating {
+                if message.content.isEmpty && message.reasoning.isEmpty && activeSearchStatus == nil && message.status == .generating {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.mini)
                         Text("正在想一想…").font(.system(size: 12)).foregroundStyle(.tertiary)
@@ -364,7 +382,9 @@ struct MessageView: View {
                 }
                 HStack(spacing: 10) {
                     if message.status == .generating {
-                        Text(message.content.isEmpty && !message.reasoning.isEmpty ? "正在深度思考…" : "正在回答…")
+                        Text(activeSearchStatus != nil
+                             ? "正在联网搜索…"
+                             : (message.content.isEmpty && !message.reasoning.isEmpty ? "正在深度思考…" : "正在回答…"))
                             .foregroundStyle(state.theme.ink)
                     } else {
                         CopyFeedbackButton(title: "复制回答", content: message.content)
@@ -391,6 +411,92 @@ struct MessageView: View {
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var sourcesCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Button { sourcesExpanded.toggle() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: sourcesExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8, weight: .semibold))
+                        Image(systemName: "globe").font(.system(size: 10)).foregroundStyle(state.theme.ink)
+                        Text(message.sources.isEmpty
+                             ? "已联网搜索 · 未找到相关网页"
+                             : "联网参考 · \(message.sources.count) 个来源")
+                            .font(.system(size: 10, weight: .medium))
+                    }.foregroundStyle(.secondary)
+                }.buttonStyle(.plain)
+                Spacer()
+                if !message.searchQueries.isEmpty {
+                    Text("\(message.searchQueries.count) 次检索")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            if sourcesExpanded {
+                if !message.searchQueries.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(message.searchQueries, id: \.self) { query in
+                                HStack(spacing: 4) {
+                                    Image(systemName: "magnifyingglass").font(.system(size: 8))
+                                    Text(query).font(.system(size: 9.5)).lineLimit(1)
+                                }
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7).padding(.vertical, 3)
+                                .background(state.theme.accent.opacity(0.08), in: Capsule())
+                            }
+                        }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(message.sources.enumerated()), id: \.element.id) { index, source in
+                        Button {
+                            if let url = URL(string: source.url),
+                               ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        } label: {
+                            HStack(alignment: .top, spacing: 8) {
+                                Text("\(index + 1)")
+                                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(state.theme.ink)
+                                    .frame(width: 16, height: 16)
+                                    .background(state.theme.accent.opacity(0.12), in: Circle())
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(source.title)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(source.domain)
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                    if !source.snippet.isEmpty {
+                                        Text(source.snippet)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 8.5))
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.top, 2)
+                            }
+                            .padding(8)
+                            .background(state.theme.background.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(state.theme.card.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(state.theme.accent.opacity(0.12)))
     }
 
     private var reasoningCard: some View {

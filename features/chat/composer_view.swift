@@ -31,6 +31,20 @@ struct ComposerView: View {
             if showSlashMenu { slashMenu }
             VStack(spacing: 6) {
                 if !state.draftAttachments.isEmpty { attachmentStrip }
+                if state.webSearchEnabled && state.webSearchNeedsKey {
+                    HStack(spacing: 6) {
+                        Image(systemName: "globe").font(.system(size: 10))
+                        Text("尚未配置 \(state.webSearchSettings.provider.title) API Key")
+                            .font(.system(size: 10))
+                        Spacer()
+                        Button("去设置") { state.openSettings(tab: "search") }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                }
                 ZStack(alignment: .topLeading) {
                     if state.draft.isEmpty {
                         Text("把想法留在这里…  输入 / 呼出快捷指令")
@@ -171,6 +185,21 @@ struct ComposerView: View {
                 .buttonStyle(.plain).disabled(state.isCurrentGenerating)
                 .help(state.thinkingEnabled ? "深度思考已开启（点击关闭）" : "开启深度思考模式")
             }
+            Button { Task { await state.toggleWebSearch() } } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "globe").font(.system(size: 10))
+                    Text("联网").font(.system(size: 10, weight: .medium))
+                }
+                .foregroundStyle(state.webSearchEnabled ? state.theme.ink : .secondary)
+                .padding(.horizontal, 7).padding(.vertical, 4)
+                .background(state.webSearchEnabled ? state.theme.accent.opacity(0.16) : .clear,
+                            in: Capsule())
+                .overlay(Capsule().strokeBorder(state.theme.accent.opacity(state.webSearchEnabled ? 0.35 : 0.14)))
+            }
+            .buttonStyle(.plain).disabled(state.isCurrentGenerating)
+            .help(state.webSearchEnabled
+                  ? "联网搜索已开启 · \(state.webSearchSettings.provider.title)（\(state.webSearchSettings.triggerMode.shortTitle)模式，点击关闭）"
+                  : "开启网页搜索（\(state.webSearchSettings.provider.title) · \(state.webSearchSettings.triggerMode.shortTitle)模式）")
             toolButton("scissors", help: "开启新上下文（⌘K）") { Task { await state.insertContextDivider() } }
                 .disabled(state.isCurrentGenerating || state.messages.isEmpty)
             Spacer()

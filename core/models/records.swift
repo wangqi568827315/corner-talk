@@ -33,6 +33,7 @@ struct ModelRecord: Codable, FetchableRecord, PersistableRecord, Identifiable, H
     var isDefault: Bool = false
     var supportsThinking: Bool = true
     var supportsVision: Bool = false
+    var supportsTools: Bool = true
 }
 
 struct ConversationRecord: Codable, FetchableRecord, PersistableRecord, Identifiable, Sendable {
@@ -45,6 +46,7 @@ struct ConversationRecord: Codable, FetchableRecord, PersistableRecord, Identifi
     var updatedAt: Date = Date()
     var isPinned: Bool = false
     var thinkingEnabled: Bool = false
+    var webSearchEnabled: Bool = false
 }
 
 enum MessageStatus: String, Codable, Sendable {
@@ -70,6 +72,100 @@ struct MessageAttachment: Codable, Equatable, Hashable, Identifiable, Sendable {
     var height: Int
 }
 
+enum WebSearchProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case tavily, bocha, brave, serper, searxng
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .tavily: "Tavily"
+        case .bocha: "博查（Bocha）"
+        case .brave: "Brave Search"
+        case .serper: "Serper（Google）"
+        case .searxng: "SearXNG（自建）"
+        }
+    }
+
+    var defaultBaseURL: String {
+        switch self {
+        case .tavily: "https://api.tavily.com/search"
+        case .bocha: "https://api.bochaai.com/v1/web-search"
+        case .brave: "https://api.search.brave.com/res/v1/web/search"
+        case .serper: "https://google.serper.dev/search"
+        case .searxng: "http://localhost:8080/search"
+        }
+    }
+
+    var requiresAPIKey: Bool { self != .searxng }
+    var keyReference: String { "websearch.\(rawValue)" }
+
+    var hint: String {
+        switch self {
+        case .tavily: "专为 AI 设计的搜索 API，直接返回清洗摘要，提供免费月度额度。"
+        case .bocha: "中文网页检索质量高、国内直连稳定，支持 AI 搜索摘要。"
+        case .brave: "独立索引的高质量搜索 API，按月提供免费调用额度。"
+        case .serper: "返回 Google 实时网页搜索结果，响应速度快。"
+        case .searxng: "自建开源聚合搜索引擎，需开启 JSON 输出（format=json），本机允许 HTTP 且免密钥。"
+        }
+    }
+}
+
+enum WebSearchTriggerMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto, toolCall, always
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: "智能结合（推荐）"
+        case .toolCall: "模型自主调用"
+        case .always: "每次前置搜索"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .auto: "智能"
+        case .toolCall: "工具"
+        case .always: "前置"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .auto: "模型支持工具调用时由其自主决定何时搜索（可多轮）；若不支持则自动降级为前置搜索注入。"
+        case .toolCall: "向模型暴露 web_search 工具，由模型判断是否需要联网以及构造检索词。"
+        case .always: "发送前直接用你的提问执行网页搜索并注入上下文，兼容所有模型与本机小模型。"
+        }
+    }
+}
+
+struct WebSearchSettings: Codable, Equatable, Sendable {
+    var provider: WebSearchProviderKind = .tavily
+    var triggerMode: WebSearchTriggerMode = .auto
+    var customBaseURL: String = ""
+    var maxResults: Int = 5
+
+    var effectiveBaseURL: String {
+        let trimmed = customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? provider.defaultBaseURL : trimmed
+    }
+
+    var clampedMaxResults: Int { min(10, max(1, maxResults)) }
+}
+
+struct WebSearchSource: Codable, Equatable, Hashable, Identifiable, Sendable {
+    var id: String = UUID().uuidString
+    var title: String
+    var url: String
+    var snippet: String
+    var query: String? = nil
+
+    var domain: String {
+        guard let host = URL(string: url)?.host else { return url }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+}
+
 struct MessageRecord: Codable, FetchableRecord, PersistableRecord, Identifiable, Sendable {
     static let databaseTableName = "messages"
     var id: String = UUID().uuidString
@@ -87,6 +183,8 @@ struct MessageRecord: Codable, FetchableRecord, PersistableRecord, Identifiable,
     var finishReason: String?
     var totalTokens: Int?
     var attachments: [MessageAttachment] = []
+    var sources: [WebSearchSource] = []
+    var searchQueries: [String] = []
 }
 
 struct PromptTemplate: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable, Hashable, Sendable {
@@ -187,9 +285,54 @@ enum WireContent: Codable, Equatable, Sendable {
     }
 }
 
+struct WireToolCall: Codable, Equatable, Sendable {
+    struct Function: Codable, Equatable, Sendable {
+        var name: String
+        var arguments: String
+    }
+    var id: String
+    var type: String = "function"
+    var function: Function
+}
+
+struct WireTool: Encodable, Equatable, Sendable {
+    struct Function: Encodable, Equatable, Sendable {
+        struct Parameters: Encodable, Equatable, Sendable {
+            struct Property: Encodable, Equatable, Sendable {
+                var type: String
+                var description: String
+            }
+            var type: String = "object"
+            var properties: [String: Property]
+            var required: [String]
+        }
+        var name: String
+        var description: String
+        var parameters: Parameters
+    }
+    var type: String = "function"
+    var function: Function
+
+    static let webSearch = WireTool(
+        function: Function(
+            name: "web_search",
+            description: "搜索互联网以获取最新动态、实时数据、版本信息或核实事实。仅在需要外部实时资料时调用，查询词应简洁精准。",
+            parameters: Function.Parameters(
+                properties: [
+                    "query": .init(type: "string", description: "发往搜索引擎的简明查询关键词，支持中英文。")
+                ],
+                required: ["query"]
+            )
+        )
+    )
+}
+
 struct WireMessage: Codable, Equatable, Sendable {
     var role: String
     var content: WireContent
+    var tool_calls: [WireToolCall]?
+    var tool_call_id: String?
+    var name: String?
 
     init(role: String, content: String) {
         self.role = role
@@ -199,6 +342,19 @@ struct WireMessage: Codable, Equatable, Sendable {
     init(role: String, content: WireContent) {
         self.role = role
         self.content = content
+    }
+
+    init(assistantToolCalls: [WireToolCall], content: String = "") {
+        self.role = "assistant"
+        self.content = .text(content)
+        self.tool_calls = assistantToolCalls
+    }
+
+    init(toolCallID: String, name: String, content: String) {
+        self.role = "tool"
+        self.content = .text(content)
+        self.tool_call_id = toolCallID
+        self.name = name
     }
 
     var textContent: String { content.textValue }
@@ -215,6 +371,51 @@ struct ContextUsage: Sendable, Equatable {
 
 enum ContextBuilder {
     static let system = "你是 CornerTalk，一位细心、直接、友好的个人 AI 助手。默认使用中文回答，代码和专有名词保留原文。"
+
+    static func currentDateString(_ date: Date = Date()) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
+
+    static func webSearchSystemAddition(usesTools: Bool, now: Date = Date()) -> String {
+        let today = currentDateString(now)
+        if usesTools {
+            return """
+                当前日期：\(today)。你可以使用 web_search 工具检索最新互联网信息。
+                - 当问题涉及近期动态、实时数据、具体版本或需要核实事实时，调用 web_search 并给出精准查询词；常识或纯推理问题可直接回答，无需多余搜索。
+                - 基于检索结果作答时，请在关键事实处使用 Markdown 内联链接（如 [来源名](URL)）标注出处，不要编造未出现的链接。
+                """
+        } else {
+            return """
+                当前日期：\(today)。用户开启了联网搜索，下方会附带本次检索到的网页摘要。
+                - 请优先结合这些最新参考资料作答，若资料不足或与问题无关请如实说明。
+                - 引用参考资料时，请在关键处使用 Markdown 内联链接（如 [来源名](URL)）标明出处，不要编造未提供的链接。
+                """
+        }
+    }
+
+    static func formatSearchResults(query: String, sources: [WebSearchSource], maxCharacters: Int = 5_000) -> String {
+        guard !sources.isEmpty else {
+            return "[网页搜索结果] 查询「\(query)」未找到相关网页，请基于已有知识回答并说明未查到最新资料。"
+        }
+        var lines: [String] = ["[网页搜索结果 · 查询：\(query)]"]
+        var used = lines[0].count
+        for (index, item) in sources.enumerated() {
+            let cleanSnippet = item.snippet
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let clippedSnippet = cleanSnippet.count > 420 ? String(cleanSnippet.prefix(420)) + "…" : cleanSnippet
+            let block = "[\(index + 1)] \(item.title)\nURL: \(item.url)\n摘要: \(clippedSnippet)"
+            if used + block.count + 2 > maxCharacters { break }
+            lines.append(block)
+            used += block.count + 2
+        }
+        return lines.joined(separator: "\n\n")
+    }
 
     static func activeMessages(from messages: [MessageRecord]) -> ArraySlice<MessageRecord> {
         if let lastDivider = messages.lastIndex(where: { $0.role == .divider }) {
@@ -256,8 +457,21 @@ enum ContextBuilder {
 
     static func build(messages: [MessageRecord], input: String, attachments: [MessageAttachment] = [],
                       maxTurns: Int = 20, maxCharacters: Int = 24_000,
+                      systemAddition: String? = nil, currentUserAddition: String? = nil,
                       dataURIResolver: ((MessageAttachment) -> String?)? = nil) throws -> [WireMessage] {
         guard system.count + input.count <= maxCharacters else { throw ChatError.inputTooLong }
+        let fullSystem: String
+        if let systemAddition, !systemAddition.isEmpty {
+            fullSystem = "\(system)\n\n\(systemAddition)"
+        } else {
+            fullSystem = system
+        }
+        let fullInput: String
+        if let currentUserAddition, !currentUserAddition.isEmpty {
+            fullInput = input.isEmpty ? currentUserAddition : "\(input)\n\n\(currentUserAddition)"
+        } else {
+            fullInput = input
+        }
         let active = activeMessages(from: messages)
         var turns: [[WireMessage]] = []
         for user in active where user.role == .user {
@@ -269,12 +483,13 @@ enum ContextBuilder {
                           WireMessage(role: "assistant", content: assistant.content)])
         }
         turns = Array(turns.suffix(max(0, maxTurns)))
-        var count = system.count + input.count + turns.flatMap { $0 }.reduce(0) { $0 + $1.content.characterCount }
-        while count > maxCharacters, !turns.isEmpty {
-            count -= turns.removeFirst().reduce(0) { $0 + $1.content.characterCount }
+        let historyBudget = max(0, maxCharacters - system.count - input.count)
+        var historyCount = turns.flatMap { $0 }.reduce(0) { $0 + $1.content.characterCount }
+        while historyCount > historyBudget, !turns.isEmpty {
+            historyCount -= turns.removeFirst().reduce(0) { $0 + $1.content.characterCount }
         }
-        let current = makeUserContent(text: input, attachments: attachments, dataURIResolver: dataURIResolver)
-        return [WireMessage(role: "system", content: system)] + turns.flatMap { $0 }
+        let current = makeUserContent(text: fullInput, attachments: attachments, dataURIResolver: dataURIResolver)
+        return [WireMessage(role: "system", content: fullSystem)] + turns.flatMap { $0 }
             + [WireMessage(role: "user", content: current)]
     }
 }
@@ -283,6 +498,7 @@ enum ChatError: LocalizedError, Sendable {
     case invalidURL, inputTooLong, unauthorized, forbidden, rateLimited, serverError
     case http(Int), malformedStream, unexpectedEOF, firstByteTimeout, idleTimeout, totalTimeout
     case visionUnsupported, tooManyAttachments, invalidAttachment
+    case searchAuthFailed, searchRateLimited, searchFailed(String)
     var errorDescription: String? {
         switch self {
         case .invalidURL: "服务地址必须是有效的 HTTPS 地址（本机 localhost / 127.0.0.1 允许 HTTP），且不能包含账号、查询参数或片段。"
@@ -300,6 +516,9 @@ enum ChatError: LocalizedError, Sendable {
         case .visionUnsupported: "当前模型未开启图片输入（Vision），请在设置中启用或移除图片。"
         case .tooManyAttachments: "单条消息最多附加 4 张图片。"
         case .invalidAttachment: "无法读取所选图片，请确认文件格式有效。"
+        case .searchAuthFailed: "搜索引擎 API Key 无效或未授权，请在「设置 -> 联网」中检查。"
+        case .searchRateLimited: "搜索引擎请求限流或额度不足，请稍后重试。"
+        case .searchFailed(let detail): "网页搜索失败：\(detail)"
         }
     }
 }

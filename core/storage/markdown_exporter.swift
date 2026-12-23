@@ -45,6 +45,17 @@ enum MarkdownExporter {
                     lines.append(message.content)
                     lines.append("")
                 }
+                if !message.sources.isEmpty {
+                    lines.append("<details>")
+                    lines.append("<summary>参考来源（\(message.sources.count)）</summary>")
+                    lines.append("")
+                    for (index, source) in message.sources.enumerated() {
+                        lines.append("\(index + 1). [\(source.title)](\(source.url))")
+                    }
+                    lines.append("")
+                    lines.append("</details>")
+                    lines.append("")
+                }
                 if message.status != .complete {
                     lines.append("> 状态：\(message.status.title)")
                     lines.append("")

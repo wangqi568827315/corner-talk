@@ -21,6 +21,7 @@ struct SettingsView: View {
                 }.padding(.bottom, 20).padding(.top, 8)
                 nav("providers", title: "服务商", symbol: "network")
                 nav("models", title: "模型", symbol: "square.stack.3d.up")
+                nav("search", title: "联网", symbol: "globe")
                 nav("prompts", title: "指令", symbol: "command")
                 nav("appearance", title: "外观", symbol: "paintpalette")
                 nav("general", title: "通用", symbol: "gearshape")
@@ -31,6 +32,7 @@ struct SettingsView: View {
             Group {
                 switch tab {
                 case "models": ModelsSettings(state: state)
+                case "search": WebSearchSettingsView(state: state)
                 case "prompts": PromptsSettings(state: state)
                 case "appearance": appearance
                 case "general": GeneralSettings(state: state)
@@ -339,6 +341,7 @@ struct ModelsSettings: View {
                                         if model.isDefault { Text("默认").font(.system(size: 9)).foregroundStyle(state.theme.ink) }
                                         if model.supportsThinking { Text("思考").font(.system(size: 9)).foregroundStyle(.secondary) }
                                         if model.supportsVision { Text("识图").font(.system(size: 9)).foregroundStyle(.secondary) }
+                                        if model.supportsTools { Text("工具").font(.system(size: 9)).foregroundStyle(.secondary) }
                                         if !model.enabled { Text("已停用").font(.system(size: 9)).foregroundStyle(.tertiary) }
                                     }
                                     Text("\(state.providers.first { $0.id == model.providerID }?.name ?? "")  ·  \(model.modelID)")
@@ -381,7 +384,8 @@ struct ModelEditor: View {
             Toggle("作为新对话的默认模型", isOn: $model.isDefault).disabled(!model.enabled)
             Toggle("支持深度思考（thinking 参数）", isOn: $model.supportsThinking)
             Toggle("支持图片输入（Vision 多模态）", isOn: $model.supportsVision)
-            Text("开启 thinking 后可在输入框切换思考模式；若服务商不接受 thinking 字段请关闭。")
+            Toggle("支持工具调用（Function Calling）", isOn: $model.supportsTools)
+            Text("开启 thinking 后可在输入框切换思考模式；开启工具调用后，联网「智能结合」模式由模型自主决定何时搜索，关闭则自动走前置检索。")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
             if let error { Text(error).font(.system(size: 11)).foregroundStyle(.red) }
             HStack {
@@ -397,6 +401,154 @@ struct ModelEditor: View {
                 }.buttonStyle(.borderedProminent).disabled(saving || state.modelBusy(model.id))
             }
         }.padding(26).frame(width: 440).textFieldStyle(.roundedBorder)
+    }
+}
+
+struct WebSearchSettingsView: View {
+    var state: AppState
+    @State private var draft = WebSearchSettings()
+    @State private var key = ""
+    @State private var hasKey = false
+    @State private var result: String?
+    @State private var testing = false
+    @State private var confirmingTest = false
+    @State private var removingKey = false
+
+    private var isLocal: Bool { WebSearchClient.isLocalEndpoint(for: draft) }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                settingsHeading("联网搜索", subtitle: "接入独立搜索引擎 API，DeepSeek、豆包、自定义中转与本机模型均可直接联网。")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(WebSearchProviderKind.allCases) { item in
+                            Button {
+                                draft.provider = item
+                                draft.customBaseURL = ""
+                                key = ""
+                                result = nil
+                                reloadKeyStatus()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Circle().fill(draft.provider == item ? state.theme.accent : Color.gray.opacity(0.35))
+                                        .frame(width: 6, height: 6)
+                                    Text(item.title).font(.system(size: 12, weight: .medium))
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .background(draft.provider == item ? state.theme.accent.opacity(0.14) : state.theme.card,
+                                            in: RoundedRectangle(cornerRadius: 9))
+                                .overlay(RoundedRectangle(cornerRadius: 9)
+                                    .strokeBorder(state.theme.accent.opacity(draft.provider == item ? 0.35 : 0.08)))
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+                Text(draft.provider.hint).font(.system(size: 11)).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("触发方式").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Picker("触发方式", selection: $draft.triggerMode) {
+                        ForEach(WebSearchTriggerMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }.pickerStyle(.segmented).labelsHidden()
+                    Text(draft.triggerMode.summary).font(.system(size: 10.5)).foregroundStyle(.secondary).lineSpacing(3)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(draft.provider == .searxng
+                         ? "SearXNG 实例地址（本机允许 HTTP，公网需 HTTPS）"
+                         : "接口地址（留空使用官方默认地址）")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    TextField(draft.provider.defaultBaseURL, text: $draft.customBaseURL)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("API Key").font(.system(size: 11)).foregroundStyle(.secondary)
+                        Spacer()
+                        Label(hasKey ? "已存入钥匙串" : (draft.provider.requiresAPIKey ? "尚未配置" : "可留空"),
+                              systemImage: hasKey ? "checkmark.shield" : "key")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    SecureField(
+                        hasKey ? "留空保留已有密钥；输入以替换"
+                            : (draft.provider.requiresAPIKey ? "粘贴 \(draft.provider.title) API Key" : "可选：若自建实例开启了鉴权可填写"),
+                        text: $key
+                    )
+                }
+                HStack {
+                    Text("单次返回网页数").font(.system(size: 12))
+                    Spacer()
+                    Stepper(value: $draft.maxResults, in: 3...10) {
+                        Text("\(draft.maxResults) 条").font(.system(size: 12, design: .monospaced))
+                    }
+                }
+                HStack(spacing: 10) {
+                    Button("保存配置") { save(remove: false) }
+                        .buttonStyle(.borderedProminent).disabled(testing)
+                    Button(testing ? "测试中…" : "测试搜索") { confirmingTest = true }
+                        .disabled(testing)
+                    Spacer()
+                    if hasKey {
+                        Button("移除密钥", role: .destructive) { removingKey = true }
+                            .disabled(testing)
+                    }
+                }
+                if let result {
+                    Text(result).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                Text("在聊天输入框底部点击「联网」即可按对话开启或关闭。首次使用公网搜索引擎时会征求同意；检索来源会随消息以明文保存在本机。")
+                    .font(.system(size: 10.5)).foregroundStyle(.tertiary).lineSpacing(4)
+            }.padding(28)
+        }
+        .textFieldStyle(.roundedBorder)
+        .onAppear {
+            draft = state.webSearchSettings
+            reloadKeyStatus()
+        }
+        .alert("从钥匙串移除搜索引擎 API Key？", isPresented: $removingKey) {
+            Button("取消", role: .cancel) { }
+            Button("移除", role: .destructive) { save(remove: true) }
+        } message: { Text("移除后需重新填写密钥才能继续使用 \(draft.provider.title)。") }
+        .alert("确认测试搜索？", isPresented: $confirmingTest) {
+            Button("取消", role: .cancel) { }
+            Button("立即测试") { runTest() }
+        } message: {
+            Text(isLocal
+                 ? "将向本机地址 \(draft.effectiveBaseURL) 发送一次短查询测试连通性。"
+                 : "将向 \(draft.effectiveBaseURL) 发送一次短查询，可能会消耗 1 次搜索 API 额度。")
+        }
+    }
+
+    private func reloadKeyStatus() {
+        do { hasKey = (try KeychainStore.read(draft.provider.keyReference))?.isEmpty == false }
+        catch { result = error.localizedDescription }
+    }
+
+    private func save(remove: Bool) {
+        do {
+            try state.saveWebSearchSettings(draft, key: key, removeKey: remove)
+            key = ""
+            reloadKeyStatus()
+            result = remove ? "密钥已移除。" : "联网搜索配置已保存。"
+        } catch {
+            result = error.localizedDescription
+        }
+    }
+
+    private func runTest() {
+        testing = true
+        result = "正在连接 \(draft.provider.title)…"
+        let snapshot = draft
+        let pending = key
+        Task {
+            do {
+                let outcome = try await state.testWebSearchConnection(settings: snapshot, pendingKey: pending)
+                result = "连接成功 · 耗时 \(outcome.latencyMS) ms · 返回 \(outcome.count) 条结果"
+            } catch {
+                result = "测试失败：\(AppState.friendlyError(error))"
+            }
+            testing = false
+        }
     }
 }
 

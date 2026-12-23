@@ -38,16 +38,65 @@ struct SSEParser: Sendable {
     }
 }
 
+struct ToolCallDelta: Sendable, Equatable {
+    var index: Int
+    var id: String?
+    var type: String?
+    var functionName: String?
+    var argumentsFragment: String?
+}
+
+struct ToolCallAccumulator: Sendable {
+    private struct Slot {
+        var id = ""
+        var type = "function"
+        var name = ""
+        var arguments = ""
+    }
+    private var slots: [Int: Slot] = [:]
+
+    var isEmpty: Bool { slots.isEmpty }
+
+    mutating func append(_ delta: ToolCallDelta) {
+        var slot = slots[delta.index] ?? Slot()
+        if let id = delta.id, !id.isEmpty { slot.id = id }
+        if let type = delta.type, !type.isEmpty { slot.type = type }
+        if let name = delta.functionName, !name.isEmpty { slot.name += name }
+        if let args = delta.argumentsFragment, !args.isEmpty { slot.arguments += args }
+        slots[delta.index] = slot
+    }
+
+    func finalize() -> [WireToolCall] {
+        slots.keys.sorted().compactMap { index in
+            guard let slot = slots[index], !slot.name.isEmpty else { return nil }
+            let callID = slot.id.isEmpty ? "call_\(index)" : slot.id
+            return WireToolCall(id: callID, type: slot.type,
+                                function: .init(name: slot.name, arguments: slot.arguments))
+        }
+    }
+}
+
 enum ChatEvent: Sendable, Equatable {
-    case text(String), reasoning(String), finish(String), usage(Int), done
+    case text(String), reasoning(String), toolCall(ToolCallDelta), finish(String), usage(Int), done
 }
 
 struct CompletionChunk: Decodable {
     struct Choice: Decodable {
         struct Delta: Decodable {
+            struct ToolCall: Decodable {
+                struct Function: Decodable {
+                    var name: String?
+                    var arguments: String?
+                }
+                var index: Int?
+                var id: String?
+                var type: String?
+                var function: Function?
+            }
             var content: String?
             var reasoning_content: String?
             var reasoning: String?
+            var tool_calls: [ToolCall]?
         }
         var delta: Delta?
         var finish_reason: String?
@@ -66,6 +115,17 @@ struct CompletionChunk: Decodable {
             if let text = choice.delta?.content, !text.isEmpty { events.append(.text(text)) }
             if let reasoning = choice.delta?.reasoning_content ?? choice.delta?.reasoning, !reasoning.isEmpty {
                 events.append(.reasoning(reasoning))
+            }
+            if let toolCalls = choice.delta?.tool_calls {
+                for (offset, item) in toolCalls.enumerated() {
+                    events.append(.toolCall(ToolCallDelta(
+                        index: item.index ?? offset,
+                        id: item.id,
+                        type: item.type,
+                        functionName: item.function?.name,
+                        argumentsFragment: item.function?.arguments
+                    )))
+                }
             }
             if let finish = choice.finish_reason { events.append(.finish(finish)) }
         }

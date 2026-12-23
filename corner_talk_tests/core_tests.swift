@@ -175,11 +175,50 @@ struct CoreTests {
         #expect(snap.conversations.first?.id == "legacy-conv")
         #expect(snap.conversations.first?.isPinned == false)
         #expect(snap.conversations.first?.thinkingEnabled == false)
+        #expect(snap.conversations.first?.webSearchEnabled == false)
         #expect(snap.models.first?.supportsVision == false)
+        #expect(snap.models.first?.supportsTools == true)
         #expect(snap.prompts.count == 4)
         let msgs = try await upgraded.messages(for: "legacy-conv")
         #expect(msgs.first?.attachments.isEmpty == true)
+        #expect(msgs.first?.sources.isEmpty == true)
         #expect(try await upgraded.searchConversations(query: "迁移关键词").first?.conversationID == "legacy-conv")
+    }
+
+    @Test("流式 tool_calls 解析、工具请求编码与多搜索引擎结果解析")
+    func webSearchProtocol() throws {
+        let c1 = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_42\",\"type\":\"function\",\"function\":{\"name\":\"web_search\",\"arguments\":\"{\\\"query\\\":\\\"macOS\"}}]}}]}"
+        let c2 = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\" SwiftUI\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}"
+        var acc = ToolCallAccumulator()
+        for payload in [c1, c2] {
+            for event in try CompletionChunk.events(from: payload) {
+                if case .toolCall(let delta) = event { acc.append(delta) }
+            }
+        }
+        let calls = acc.finalize()
+        #expect(calls.count == 1)
+        #expect(calls[0].id == "call_42")
+        #expect(WebSearchClient.parseToolQuery(from: calls[0].function.arguments) == "macOS SwiftUI")
+        let req = try ChatClient.request(
+            provider: ProviderRecord(id: "p", kind: .custom, name: "P", baseURL: "https://example.com/v1"),
+            model: ModelRecord(providerID: "p", name: "M", modelID: "m", supportsThinking: false),
+            key: "k",
+            messages: [WireMessage(assistantToolCalls: calls),
+                       WireMessage(toolCallID: "call_42", name: "web_search", content: "ok")],
+            tools: [.webSearch]
+        )
+        let body = try #require(JSONSerialization.jsonObject(with: #require(req.httpBody)) as? [String: Any])
+        #expect(body["tool_choice"] as? String == "auto")
+        #expect((body["tools"] as? [[String: Any]])?.count == 1)
+        let parsed = try WebSearchClient.parseResults(
+            data: Data("{\"results\":[{\"title\":\"Swift\",\"url\":\"https://www.swift.org\",\"content\":\"官网\"}]}".utf8),
+            provider: .tavily, query: "swift", limit: 5
+        )
+        #expect(parsed.first?.domain == "swift.org")
+        #expect(try WebSearchClient.endpoint(for: .searxng, customBaseURL: "http://localhost:8080").absoluteString == "http://localhost:8080/search")
+        #expect(throws: ChatError.self) {
+            try WebSearchClient.endpoint(for: .tavily, customBaseURL: "http://example.com/search")
+        }
     }
 
     @Test("首字节、流空闲与总时长分别限制")

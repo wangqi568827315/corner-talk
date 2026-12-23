@@ -69,6 +69,7 @@ struct ChatClient: Sendable {
 
     static func request(provider: ProviderRecord, model: ModelRecord, key: String?,
                         messages: [WireMessage], thinkingEnabled: Bool = false,
+                        tools: [WireTool]? = nil,
                         stream: Bool = true, maxTokens: Int? = nil) throws -> URLRequest {
         struct Body: Encodable {
             struct Thinking: Encodable { let type: String }
@@ -79,6 +80,8 @@ struct ChatClient: Sendable {
             let max_tokens: Int?
             let thinking: Thinking?
             let stream_options: StreamOptions?
+            let tools: [WireTool]?
+            let tool_choice: String?
         }
         var request = URLRequest(url: try endpoint(provider.baseURL))
         request.httpMethod = "POST"
@@ -89,8 +92,11 @@ struct ChatClient: Sendable {
         request.setValue(stream ? "text/event-stream" : "application/json", forHTTPHeaderField: "Accept")
         let thinking = model.supportsThinking ? Body.Thinking(type: thinkingEnabled ? "enabled" : "disabled") : nil
         let streamOptions = (stream && provider.kind == .deepSeek) ? Body.StreamOptions() : nil
+        let activeTools = (tools?.isEmpty == false) ? tools : nil
+        let toolChoice = activeTools != nil ? "auto" : nil
         request.httpBody = try JSONEncoder().encode(Body(model: model.modelID, messages: messages,
-            stream: stream, max_tokens: maxTokens, thinking: thinking, stream_options: streamOptions))
+            stream: stream, max_tokens: maxTokens, thinking: thinking, stream_options: streamOptions,
+            tools: activeTools, tool_choice: toolChoice))
         return request
     }
 
