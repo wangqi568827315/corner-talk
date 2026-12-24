@@ -194,6 +194,8 @@ struct FloatingIconView: View {
     private var screenObserver: NSObjectProtocol?
     private var baseChatSize: NSSize
     private var adjustingFrame = false
+    private var keychainGuardDepth = 0
+    private var suppressOutsideHideUntil: Date = .distantPast
 
     init(state: AppState) {
         self.state = state
@@ -233,6 +235,7 @@ struct FloatingIconView: View {
         state.onOpenSettings = { [weak self] in self?.openSettings() }
         state.onResetIconPosition = { [weak self] in self?.resetIconPosition() }
         state.onThemeChange = { [weak self] in self?.applyThemeAppearance() }
+        state.onBeginKeychainAccess = { [weak self] in self?.beginKeychainAccess() ?? {} }
         applyThemeAppearance()
         restorePosition()
         icon.orderFrontRegardless()
@@ -295,9 +298,41 @@ struct FloatingIconView: View {
         Task { await state.flushDraft() }
     }
     private func hideIfOutside() {
-        guard !state.isPinned else { return }
+        guard !state.isPinned, keychainGuardDepth == 0, Date() >= suppressOutsideHideUntil else { return }
         let point = NSEvent.mouseLocation
         if !chat.frame.contains(point) && !icon.frame.contains(point) { hide() }
+    }
+
+    /// 钥匙串系统授权框关闭后，macOS 会把焦点切回上一个常规应用；这里在确认弹过框时把可见窗口拉回前台。
+    private func beginKeychainAccess() -> () -> Void {
+        let chatWasVisible = chat.isVisible
+        let wasActive = NSApp.isActive
+        let start = ContinuousClock.now
+        keychainGuardDepth += 1
+        return { [weak self] in
+            guard let self else { return }
+            self.keychainGuardDepth = max(0, self.keychainGuardDepth - 1)
+            let elapsed = start.duration(to: .now)
+            let likelyPrompted = elapsed >= .milliseconds(150) || (wasActive && !NSApp.isActive)
+            guard likelyPrompted else { return }
+            self.suppressOutsideHideUntil = Date().addingTimeInterval(0.3)
+            Task { @MainActor [weak self] in
+                self?.restoreForegroundWindow(preferChat: chatWasVisible)
+                try? await Task.sleep(for: .milliseconds(150))
+                self?.restoreForegroundWindow(preferChat: chatWasVisible, onlyIfInactive: true)
+            }
+        }
+    }
+
+    private func restoreForegroundWindow(preferChat: Bool, onlyIfInactive: Bool = false) {
+        if onlyIfInactive && NSApp.isActive { return }
+        if let settings, settings.isVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            settings.makeKeyAndOrderFront(nil)
+        } else if preferChat, chat.isVisible {
+            NSApp.activate(ignoringOtherApps: true)
+            chat.makeKeyAndOrderFront(nil)
+        }
     }
 
     func windowDidResize(_ notification: Notification) {
@@ -387,6 +422,7 @@ struct FloatingIconView: View {
     }
     func cleanup() {
         state.onThemeChange = nil
+        state.onBeginKeychainAccess = nil
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }

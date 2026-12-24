@@ -4,6 +4,17 @@ import Security
 enum KeychainStore {
     static let service = "local.cornertalk.CornerTalk.api"
 
+    /// 仅查询条目元数据，不读取密文，避免打开设置或切换服务商时触发系统钥匙串授权弹窗。
+    static func exists(_ reference: String, service: String = service) throws -> Bool {
+        var query = query(reference, service: service)
+        query[kSecReturnAttributes as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        if status == errSecItemNotFound { return false }
+        guard status == errSecSuccess else { throw KeychainError(status: status) }
+        return true
+    }
+
     static func read(_ reference: String, service: String = service) throws -> String? {
         var query = query(reference, service: service)
         query[kSecReturnData as String] = true

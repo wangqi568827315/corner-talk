@@ -63,34 +63,51 @@ struct SettingsView: View {
     }
 
     private var appearance: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            settingsHeading("留一个喜欢的角落", subtitle: "三个气质，同一种安静陪伴。")
-            ForEach(TalkTheme.allCases) { theme in
-                Button { state.theme = theme } label: {
-                    HStack(spacing: 16) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 12).fill(theme.background)
-                            CornerMark(color: theme.accent, size: 24)
-                        }.frame(width: 64, height: 48).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.gray.opacity(0.15)))
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(theme.title).font(.system(size: 13, weight: .medium))
-                            Text(theme.subtitle).font(.system(size: 11)).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: state.theme == theme ? "checkmark.circle.fill" : "circle").foregroundStyle(theme.accent)
-                    }.padding(14).background(state.theme.card, in: RoundedRectangle(cornerRadius: 14))
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain)
-            }
-            HStack {
-                Text("聊天字号").font(.system(size: 12))
-                Slider(value: $state.textScale, in: 1...1.4, step: 0.1)
-                Text("\(Int(state.textScale * 100))%").font(.system(size: 11, design: .monospaced)).frame(width: 40)
-            }
-            Text("极光玻璃跟随系统深浅模式；暖纸与石墨使用各自的明暗配色。")
-                .font(.system(size: 11)).foregroundStyle(.secondary)
-            Spacer()
-        }.padding(28)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                settingsHeading("留一个喜欢的角落", subtitle: "多种气质，同一种安静陪伴。")
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                    ForEach(TalkTheme.allCases) { theme in
+                        let selected = state.theme == theme
+                        Button { state.theme = theme } label: {
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 10).fill(theme.background)
+                                    CornerMark(color: theme.accent, size: 20)
+                                }.frame(width: 48, height: 40)
+                                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.gray.opacity(0.18)))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(theme.title).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                                        Text(theme.modeLabel)
+                                            .font(.system(size: 9))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 5).padding(.vertical, 1.5)
+                                            .background(theme.accent.opacity(0.12), in: Capsule())
+                                    }
+                                    Text(theme.subtitle).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(theme.accent)
+                            }
+                            .padding(12)
+                            .background(state.theme.card, in: RoundedRectangle(cornerRadius: 13))
+                            .overlay(RoundedRectangle(cornerRadius: 13)
+                                .strokeBorder(selected ? state.theme.accent.opacity(0.45) : .clear, lineWidth: 1))
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+                HStack {
+                    Text("聊天字号").font(.system(size: 12))
+                    Slider(value: $state.textScale, in: 1...1.4, step: 0.1)
+                    Text("\(Int(state.textScale * 100))%").font(.system(size: 11, design: .monospaced)).frame(width: 40)
+                }
+                Text("标记「跟随系统」的主题会自动响应系统深浅模式，其余主题保持各自的明暗配色。")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }.padding(28)
+        }
     }
 }
 
@@ -268,7 +285,7 @@ struct ProviderEditor: View {
         .task {
             testModelID = providerModels.first?.id ?? ""
             inUse = await state.providerInUse(provider.id)
-            do { hasKey = try KeychainStore.read(provider.keyReference) != nil } catch { result = error.localizedDescription }
+            do { hasKey = try KeychainStore.exists(provider.keyReference) } catch { result = error.localizedDescription }
         }
         .alert("从钥匙串移除 API Key？", isPresented: $removing) {
             Button("取消", role: .cancel) { }
@@ -300,7 +317,7 @@ struct ProviderEditor: View {
         Task {
             do {
                 try await state.saveProvider(provider, key: key, removeKey: remove)
-                key = ""; hasKey = try KeychainStore.read(provider.keyReference) != nil
+                key = ""; hasKey = try KeychainStore.exists(provider.keyReference)
                 result = remove ? "密钥已移除。" : "配置已保存。"
             } catch { result = error.localizedDescription }
             saving = false
@@ -544,7 +561,7 @@ struct WebSearchSettingsView: View {
     }
 
     private func reloadKeyStatus() {
-        do { hasKey = (try KeychainStore.read(draft.provider.keyReference))?.isEmpty == false }
+        do { hasKey = try KeychainStore.exists(draft.provider.keyReference) }
         catch { result = error.localizedDescription }
     }
 

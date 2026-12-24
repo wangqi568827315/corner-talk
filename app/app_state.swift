@@ -57,6 +57,7 @@ final class AppState {
     var onHide: (() -> Void)?
     var onShortcutChange: (() -> Void)?
     var onThemeChange: (() -> Void)?
+    var onBeginKeychainAccess: (() -> (() -> Void))?
     @ObservationIgnored let attachmentStore = AttachmentStore.shared
     @ObservationIgnored private let client = ChatClient()
     @ObservationIgnored private let webSearchClient = WebSearchClient()
@@ -290,10 +291,15 @@ final class AppState {
         catch { notice = error.localizedDescription }
     }
 
+    private func accessKeychain<T>(_ operation: () throws -> T) rethrows -> T {
+        let end = onBeginKeychainAccess?()
+        defer { end?() }
+        return try operation()
+    }
+
     func refreshWebSearchKeyStatus() {
         let ref = webSearchSettings.provider.keyReference
-        let existing = (try? KeychainStore.read(ref)) ?? nil
-        webSearchKeyConfigured = existing?.isEmpty == false
+        webSearchKeyConfigured = (try? KeychainStore.exists(ref)) ?? false
     }
 
     func saveWebSearchSettings(_ settings: WebSearchSettings, key: String, removeKey: Bool = false) throws {
@@ -302,11 +308,11 @@ final class AppState {
         clean.maxResults = clean.clampedMaxResults
         _ = try WebSearchClient.endpoint(for: clean.provider, customBaseURL: clean.customBaseURL)
         if removeKey {
-            try KeychainStore.remove(clean.provider.keyReference)
+            try accessKeychain { try KeychainStore.remove(clean.provider.keyReference) }
         } else {
             let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                try KeychainStore.save(trimmed, reference: clean.provider.keyReference)
+                try accessKeychain { try KeychainStore.save(trimmed, reference: clean.provider.keyReference) }
             }
         }
         webSearchSettings = clean
@@ -315,7 +321,7 @@ final class AppState {
 
     func testWebSearchConnection(settings: WebSearchSettings, pendingKey: String) async throws -> (latencyMS: Int, count: Int) {
         let trimmed = pendingKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let saved = try KeychainStore.read(settings.provider.keyReference)
+        let saved = try accessKeychain { try KeychainStore.read(settings.provider.keyReference) }
         let key = trimmed.isEmpty ? saved : trimmed
         if settings.provider.requiresAPIKey, (key == nil || key?.isEmpty == true) {
             throw SettingsError.missingKey(settings.provider.title)
@@ -497,9 +503,10 @@ final class AppState {
         clean.baseURL = clean.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.name.isEmpty else { throw SettingsError.emptyProviderName }
         _ = try ChatClient.endpoint(clean.baseURL)
-        if removeKey { try KeychainStore.remove(clean.keyReference) }
+        if removeKey { try accessKeychain { try KeychainStore.remove(clean.keyReference) } }
         else if !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            try KeychainStore.save(key.trimmingCharacters(in: .whitespacesAndNewlines), reference: clean.keyReference)
+            let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            try accessKeychain { try KeychainStore.save(trimmed, reference: clean.keyReference) }
         }
         try await store.saveProvider(clean)
         try await reload()
@@ -514,7 +521,7 @@ final class AppState {
         guard let store, !providerBusy(id) else { return false }
         let removed = try await store.deleteProvider(id)
         if removed {
-            try? KeychainStore.remove("provider.\(id)")
+            try? accessKeychain { try KeychainStore.remove("provider.\(id)") }
             try await reload()
         }
         return removed
@@ -522,7 +529,7 @@ final class AppState {
 
     func testConnection(provider: ProviderRecord, model: ModelRecord, pendingKey: String) async throws -> Int {
         let trimmed = pendingKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let saved = try KeychainStore.read(provider.keyReference)
+        let saved = try accessKeychain { try KeychainStore.read(provider.keyReference) }
         let key = trimmed.isEmpty ? saved : trimmed
         let isLocal = ChatClient.isLocalEndpoint(provider.baseURL)
         if !isLocal, (key == nil || key?.isEmpty == true) {
@@ -663,7 +670,7 @@ final class AppState {
         guard !input.isEmpty || !currentAttachments.isEmpty else { return }
         do {
             let isLocal = ChatClient.isLocalEndpoint(provider.baseURL)
-            let key = try KeychainStore.read(provider.keyReference)
+            let key = try accessKeychain { try KeychainStore.read(provider.keyReference) }
             if !isLocal, (key == nil || key?.isEmpty == true) {
                 notice = "请先在设置中保存 \(provider.name) 的 API Key。"; onOpenSettings?(); return
             }
@@ -679,7 +686,7 @@ final class AppState {
             var useExternalSearch = false
             var nativeStrategy: NativeSearchStrategy?
             if useWebSearch {
-                searchKey = try KeychainStore.read(searchSettings.provider.keyReference)
+                searchKey = try accessKeychain { try KeychainStore.read(searchSettings.provider.keyReference) }
                 let hasExternalKey = searchKey.map { !$0.isEmpty } ?? false
                 if searchSettings.isExternalConfigured(hasKey: hasExternalKey) {
                     _ = try WebSearchClient.endpoint(for: searchSettings.provider, customBaseURL: searchSettings.customBaseURL)

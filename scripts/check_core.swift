@@ -260,9 +260,14 @@ struct CoreChecks {
 
     @MainActor
     static func themeChecks() throws {
-        try require(TalkTheme.aurora.appearance == nil
-            && TalkTheme.paper.appearance?.name == .aqua
-            && TalkTheme.graphite.appearance?.name == .darkAqua, "主题原生外观映射：系统 / 浅色 / 深色")
+        let systemThemes: [TalkTheme] = [.aurora, .lavender]
+        let lightThemes: [TalkTheme] = [.paper, .matcha, .sakura]
+        let darkThemes: [TalkTheme] = [.graphite, .amber, .obsidian]
+        try require(systemThemes.allSatisfy { $0.appearance == nil }
+            && lightThemes.allSatisfy { $0.appearance?.name == .aqua }
+            && darkThemes.allSatisfy { $0.appearance?.name == .darkAqua }
+            && systemThemes.count + lightThemes.count + darkThemes.count == TalkTheme.allCases.count,
+            "主题原生外观映射：系统 / 浅色 / 深色")
         // 仅用离屏视图验证继承，不创建窗口或启动应用。
         let parent = NSView()
         let content = NSView()
@@ -270,7 +275,7 @@ struct CoreChecks {
         for system: NSAppearance.Name in [.aqua, .darkAqua] {
             parent.appearance = NSAppearance(named: system)
             for _ in 0..<3 {
-                for theme: TalkTheme in [.graphite, .aurora, .paper, .aurora] {
+                for theme in TalkTheme.allCases + [.aurora, .lavender] {
                     content.appearance = theme.appearance
                     let expected = theme.appearance?.name ?? system
                     guard content.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == expected else {
@@ -278,15 +283,18 @@ struct CoreChecks {
                     }
                 }
             }
-            var background: NSColor?
-            content.effectiveAppearance.performAsCurrentDrawingAppearance {
-                background = NSColor(TalkTheme.aurora.background).usingColorSpace(.sRGB)
+            for adaptiveTheme in systemThemes {
+                content.appearance = adaptiveTheme.appearance
+                var background: NSColor?
+                content.effectiveAppearance.performAsCurrentDrawingAppearance {
+                    background = NSColor(adaptiveTheme.background).usingColorSpace(.sRGB)
+                }
+                guard let background,
+                      system == .aqua ? background.redComponent > 0.9 : background.redComponent < 0.2 else {
+                    throw CheckFailure(title: "\(adaptiveTheme.title)背景跟随恢复后的系统外观")
+                }
             }
-            guard let background,
-                  system == .aqua ? background.redComponent > 0.9 : background.redComponent < 0.2 else {
-                throw CheckFailure(title: "极光玻璃背景跟随恢复后的系统外观")
-            }
-            try require(true, system == .aqua ? "反复切回极光玻璃恢复浅色背景" : "极光玻璃仍正确跟随系统深色")
+            try require(true, system == .aqua ? "反复切回跟随系统主题恢复浅色背景" : "跟随系统主题仍正确跟随系统深色")
             for theme in TalkTheme.allCases {
                 var iconColor: NSColor?
                 var iconBackground: NSColor?
@@ -306,7 +314,7 @@ struct CoreChecks {
                         "悬浮图标使用更浓的蓝色，聊天强调色保持不变")
                 }
             }
-            try require(true, system == .aqua ? "浅色模式下三个主题的悬浮图标均不透明" : "深色模式下三个主题的悬浮图标均不透明")
+            try require(true, system == .aqua ? "浅色模式下全部主题的悬浮图标均不透明" : "深色模式下全部主题的悬浮图标均不透明")
         }
     }
 
