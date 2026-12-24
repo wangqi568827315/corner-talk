@@ -34,6 +34,7 @@ struct ModelRecord: Codable, FetchableRecord, PersistableRecord, Identifiable, H
     var supportsThinking: Bool = true
     var supportsVision: Bool = false
     var supportsTools: Bool = true
+    var supportsNativeSearch: Bool = false
 }
 
 struct ConversationRecord: Codable, FetchableRecord, PersistableRecord, Identifiable, Sendable {
@@ -151,6 +152,56 @@ struct WebSearchSettings: Codable, Equatable, Sendable {
     }
 
     var clampedMaxResults: Int { min(10, max(1, maxResults)) }
+
+    func isExternalConfigured(hasKey: Bool) -> Bool {
+        provider.requiresAPIKey ? hasKey : true
+    }
+}
+
+enum NativeSearchStrategy: Equatable, Sendable {
+    case responsesWebSearch(toolType: String)
+    case chatCompletionsEnableSearch
+    case chatCompletionsOpenRouterPlugin
+    case chatCompletionsZhipuTool
+    case chatCompletionsWebSearchOptions
+    case chatCompletionsPassthrough
+
+    var label: String {
+        switch self {
+        case .responsesWebSearch: "Responses 原生联网"
+        case .chatCompletionsEnableSearch: "百炼原生联网"
+        case .chatCompletionsOpenRouterPlugin: "OpenRouter 联网插件"
+        case .chatCompletionsZhipuTool: "智谱内置联网"
+        case .chatCompletionsWebSearchOptions: "OpenAI 搜索模式"
+        case .chatCompletionsPassthrough: "模型内置联网"
+        }
+    }
+
+    static func detect(provider: ProviderRecord, model: ModelRecord) -> NativeSearchStrategy {
+        let components = URLComponents(string: provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines))
+        let host = components?.host?.lowercased() ?? ""
+        let path = components?.path.lowercased() ?? ""
+        let modelID = model.modelID.lowercased()
+
+        if provider.kind == .doubao || host.contains("volces.com") {
+            if path.contains("/bots") { return .chatCompletionsPassthrough }
+            return .responsesWebSearch(toolType: "web_search")
+        }
+        if host.contains("dashscope") {
+            return .chatCompletionsEnableSearch
+        }
+        if host.contains("openrouter.ai") {
+            return .chatCompletionsOpenRouterPlugin
+        }
+        if host.contains("bigmodel.cn") {
+            return .chatCompletionsZhipuTool
+        }
+        if host.contains("api.openai.com") {
+            if modelID.contains("search") { return .chatCompletionsWebSearchOptions }
+            return .responsesWebSearch(toolType: "web_search_preview")
+        }
+        return .chatCompletionsPassthrough
+    }
 }
 
 struct WebSearchSource: Codable, Equatable, Hashable, Identifiable, Sendable {

@@ -219,6 +219,14 @@ struct CoreTests {
         #expect(throws: ChatError.self) {
             try WebSearchClient.endpoint(for: .tavily, customBaseURL: "http://example.com/search")
         }
+        let doubao = ProviderRecord(id: "doubao", kind: .doubao, name: "豆包", baseURL: "https://ark.cn-beijing.volces.com/api/v3")
+        let model = ModelRecord(providerID: "doubao", name: "Doubao", modelID: "doubao-seed", supportsNativeSearch: true)
+        #expect(NativeSearchStrategy.detect(provider: doubao, model: model) == .responsesWebSearch(toolType: "web_search"))
+        let bocha = WebSearchSettings(provider: .bocha)
+        #expect(bocha.isExternalConfigured(hasKey: true))
+        #expect(!bocha.isExternalConfigured(hasKey: false))
+        let rEvents = try ResponsesChunk.events(from: #"{"type":"response.output_text.delta","delta":"hello"}"#)
+        #expect(rEvents == [.text("hello")])
     }
 
     @Test("首字节、流空闲与总时长分别限制")

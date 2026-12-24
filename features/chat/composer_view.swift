@@ -34,10 +34,14 @@ struct ComposerView: View {
                 if state.webSearchEnabled && state.webSearchNeedsKey {
                     HStack(spacing: 6) {
                         Image(systemName: "globe").font(.system(size: 10))
-                        Text("尚未配置 \(state.webSearchSettings.provider.title) API Key")
+                        Text("未配置搜索 Key，且当前模型未开启自带联网")
                             .font(.system(size: 10))
                         Spacer()
-                        Button("去设置") { state.openSettings(tab: "search") }
+                        Button("配引擎") { state.openSettings(tab: "search") }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .medium))
+                        Text("·").font(.system(size: 10)).foregroundStyle(.orange.opacity(0.6))
+                        Button("模型设置") { state.openSettings(tab: "models") }
                             .buttonStyle(.plain)
                             .font(.system(size: 10, weight: .medium))
                     }
@@ -198,8 +202,8 @@ struct ComposerView: View {
             }
             .buttonStyle(.plain).disabled(state.isCurrentGenerating)
             .help(state.webSearchEnabled
-                  ? "联网搜索已开启 · \(state.webSearchSettings.provider.title)（\(state.webSearchSettings.triggerMode.shortTitle)模式，点击关闭）"
-                  : "开启网页搜索（\(state.webSearchSettings.provider.title) · \(state.webSearchSettings.triggerMode.shortTitle)模式）")
+                  ? "联网已开启 · \(state.webSearchStatusSummary)（点击关闭）"
+                  : "开启联网搜索（当前通道：\(state.webSearchStatusSummary)）")
             toolButton("scissors", help: "开启新上下文（⌘K）") { Task { await state.insertContextDivider() } }
                 .disabled(state.isCurrentGenerating || state.messages.isEmpty)
             Spacer()

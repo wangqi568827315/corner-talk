@@ -342,6 +342,7 @@ struct ModelsSettings: View {
                                         if model.supportsThinking { Text("思考").font(.system(size: 9)).foregroundStyle(.secondary) }
                                         if model.supportsVision { Text("识图").font(.system(size: 9)).foregroundStyle(.secondary) }
                                         if model.supportsTools { Text("工具").font(.system(size: 9)).foregroundStyle(.secondary) }
+                                        if model.supportsNativeSearch { Text("自带联网").font(.system(size: 9)).foregroundStyle(state.theme.ink) }
                                         if !model.enabled { Text("已停用").font(.system(size: 9)).foregroundStyle(.tertiary) }
                                     }
                                     Text("\(state.providers.first { $0.id == model.providerID }?.name ?? "")  ·  \(model.modelID)")
@@ -385,7 +386,13 @@ struct ModelEditor: View {
             Toggle("支持深度思考（thinking 参数）", isOn: $model.supportsThinking)
             Toggle("支持图片输入（Vision 多模态）", isOn: $model.supportsVision)
             Toggle("支持工具调用（Function Calling）", isOn: $model.supportsTools)
-            Text("开启 thinking 后可在输入框切换思考模式；开启工具调用后，联网「智能结合」模式由模型自主决定何时搜索，关闭则自动走前置检索。")
+            Toggle("模型自带联网（未配外部搜索时自动使用）", isOn: $model.supportsNativeSearch)
+            if model.supportsNativeSearch, let provider = state.providers.first(where: { $0.id == model.providerID }) {
+                let detected = NativeSearchStrategy.detect(provider: provider, model: model)
+                Text("自动适配协议：\(detected.label)。若在「设置 -> 联网」配置了外部搜索 API Key，则会优先使用外部搜索引擎。")
+                    .font(.system(size: 10.5)).foregroundStyle(state.theme.ink)
+            }
+            Text("开启 thinking 后可在输入框切换思考模式；开启工具调用后，使用外部搜索的「智能结合」模式由模型自主决定何时搜索。")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
             if let error { Text(error).font(.system(size: 11)).foregroundStyle(.red) }
             HStack {
@@ -419,7 +426,24 @@ struct WebSearchSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                settingsHeading("联网搜索", subtitle: "接入独立搜索引擎 API，DeepSeek、豆包、自定义中转与本机模型均可直接联网。")
+                settingsHeading("联网搜索", subtitle: "已配置外部搜索引擎时优先使用外部引擎；未配置时自动走模型自带联网。")
+                HStack(spacing: 8) {
+                    Image(systemName: state.externalWebSearchConfigured ? "magnifyingglass.circle.fill" : "sparkles")
+                        .font(.system(size: 13))
+                        .foregroundStyle(state.theme.ink)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(state.externalWebSearchConfigured
+                             ? "当前优先走外部引擎：\(state.webSearchSettings.provider.title)"
+                             : "未配置外部搜索：若模型已开启「自带联网」，将自动走模型原生联网")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Text("移除外部密钥后即可自动回落到模型自带联网；为模型开启自带联网请前往「模型」页。")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(11)
+                .background(state.theme.card, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(state.theme.accent.opacity(0.16)))
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(WebSearchProviderKind.allCases) { item in

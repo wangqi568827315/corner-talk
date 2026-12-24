@@ -126,6 +126,11 @@ actor ChatStore {
                 t.add(column: "searchQueries", .text).notNull().defaults(to: "[]")
             }
         }
+        migrator.registerMigration("v4_native_search") { db in
+            try db.alter(table: "models") { t in
+                t.add(column: "supportsNativeSearch", .boolean).notNull().defaults(to: false)
+            }
+        }
         try migrator.migrate(database)
         try database.write { db in
             try db.execute(sql: "UPDATE messages SET status = 'interrupted', error = ? WHERE status = 'generating'",

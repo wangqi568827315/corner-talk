@@ -355,6 +355,79 @@ struct CoreChecks {
         let searchSettings = WebSearchSettings(provider: .tavily, customBaseURL: "https://cornertalk.unit.test/websearch", maxResults: 3)
         let searchOutcome = try await searchClient.testConnection(settings: searchSettings, key: "unit-key")
         try require(searchOutcome.latencyMS >= 1 && searchOutcome.count == 1, "URLProtocol 联网搜索测试连接与解析链路")
+        try await nativeSearchChecks()
+    }
+
+    static func nativeSearchChecks() async throws {
+        let doubao = ProviderRecord(id: "doubao", kind: .doubao, name: "豆包", baseURL: "https://ark.cn-beijing.volces.com/api/v3")
+        let doubaoModel = ModelRecord(providerID: "doubao", name: "Doubao", modelID: "doubao-seed", supportsNativeSearch: true)
+        let doubaoBot = ProviderRecord(id: "bot", kind: .doubao, name: "豆包Bot", baseURL: "https://ark.cn-beijing.volces.com/api/v3/bots")
+        let qwen = ProviderRecord(id: "qwen", kind: .custom, name: "百炼", baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        let openRouter = ProviderRecord(id: "or", kind: .custom, name: "OpenRouter", baseURL: "https://openrouter.ai/api/v1")
+        let zhipu = ProviderRecord(id: "zp", kind: .custom, name: "智谱", baseURL: "https://open.bigmodel.cn/api/paas/v4")
+        let openai = ProviderRecord(id: "oa", kind: .custom, name: "OpenAI", baseURL: "https://api.openai.com/v1")
+        let searchModel = ModelRecord(providerID: "oa", name: "Search", modelID: "gpt-4o-search-preview", supportsNativeSearch: true)
+        let gptModel = ModelRecord(providerID: "oa", name: "GPT", modelID: "gpt-4.1", supportsNativeSearch: true)
+        try require(NativeSearchStrategy.detect(provider: doubao, model: doubaoModel) == .responsesWebSearch(toolType: "web_search")
+                    && NativeSearchStrategy.detect(provider: doubaoBot, model: doubaoModel) == .chatCompletionsPassthrough
+                    && NativeSearchStrategy.detect(provider: qwen, model: doubaoModel) == .chatCompletionsEnableSearch
+                    && NativeSearchStrategy.detect(provider: openRouter, model: doubaoModel) == .chatCompletionsOpenRouterPlugin
+                    && NativeSearchStrategy.detect(provider: zhipu, model: doubaoModel) == .chatCompletionsZhipuTool
+                    && NativeSearchStrategy.detect(provider: openai, model: searchModel) == .chatCompletionsWebSearchOptions
+                    && NativeSearchStrategy.detect(provider: openai, model: gptModel) == .responsesWebSearch(toolType: "web_search_preview"),
+                    "多服务商模型自带联网协议自动匹配")
+
+        let respReq = try ChatClient.request(provider: doubao, model: doubaoModel, key: "k",
+                                             messages: [WireMessage(role: "user", content: "今日新闻")],
+                                             thinkingEnabled: true,
+                                             nativeSearch: .responsesWebSearch(toolType: "web_search"))
+        let respJSON = try JSONSerialization.jsonObject(with: respReq.httpBody!) as? [String: Any]
+        try require(respReq.url?.path.hasSuffix("/responses") == true
+                    && (respJSON?["tools"] as? [[String: Any]])?.first?["type"] as? String == "web_search"
+                    && (respJSON?["input"] as? [[String: Any]])?.count == 1,
+                    "豆包 Responses API 原生联网请求构造")
+
+        let qwenReq = try ChatClient.request(provider: qwen, model: doubaoModel, key: "k",
+                                             messages: [WireMessage(role: "user", content: "hi")],
+                                             nativeSearch: .chatCompletionsEnableSearch)
+        let qwenBody = String(data: qwenReq.httpBody!, encoding: .utf8) ?? ""
+        let orReq = try ChatClient.request(provider: openRouter, model: doubaoModel, key: "k",
+                                           messages: [WireMessage(role: "user", content: "hi")],
+                                           nativeSearch: .chatCompletionsOpenRouterPlugin)
+        let orBody = String(data: orReq.httpBody!, encoding: .utf8) ?? ""
+        let zpReq = try ChatClient.request(provider: zhipu, model: doubaoModel, key: "k",
+                                           messages: [WireMessage(role: "user", content: "hi")],
+                                           nativeSearch: .chatCompletionsZhipuTool)
+        let zpBody = String(data: zpReq.httpBody!, encoding: .utf8) ?? ""
+        try require(qwenBody.contains("\"enable_search\":true")
+                    && orBody.contains("\"plugins\":[{\"id\":\"web\"}]")
+                    && zpBody.contains("\"web_search\""),
+                    "百炼 / OpenRouter / 智谱原生联网参数编码")
+
+        let rStatus = try ResponsesChunk.events(from: #"{"type":"response.web_search_call.searching"}"#)
+        let rDelta = try ResponsesChunk.events(from: #"{"type":"response.output_text.delta","delta":"你好"}"#)
+        let rCite = try ResponsesChunk.events(from: #"{"type":"response.output_text.annotation.added","annotation":{"type":"url_citation","title":"官方公告","url":"https://example.com/news"}}"#)
+        let rDone = try ResponsesChunk.events(from: #"{"type":"response.completed","response":{"usage":{"total_tokens":42}}}"#)
+        try require(rStatus == [.searchStatus("模型正在联网搜索…")]
+                    && rDelta == [.text("你好")]
+                    && rCite.count == 1
+                    && rDone == [.usage(42), .finish("stop")],
+                    "Responses API 流式事件与引用来源解析")
+
+        let cEvents = try CompletionChunk.events(from: #"{"choices":[{"delta":{"content":"答案","annotations":[{"type":"url_citation","url_citation":{"title":"来源A","url":"https://example.com/a"}}]}}],"citations":["https://example.com/b"]}"#)
+        let extractedURLs = cEvents.compactMap { event -> String? in
+            if case .source(let src) = event { return src.url }
+            return nil
+        }
+        try require(extractedURLs == ["https://example.com/a", "https://example.com/b"],
+                    "Chat Completions 通用引用来源（annotations/citations）解析")
+
+        let bocha = WebSearchSettings(provider: .bocha)
+        let searx = WebSearchSettings(provider: .searxng)
+        try require(bocha.isExternalConfigured(hasKey: true) == true
+                    && bocha.isExternalConfigured(hasKey: false) == false
+                    && searx.isExternalConfigured(hasKey: false) == true,
+                    "外部搜索与模型自带联网优先级判定")
     }
 
     static func v1MigrationCheck() async throws {
@@ -388,11 +461,12 @@ struct CoreChecks {
                     && snap.conversations.first?.webSearchEnabled == false
                     && snap.models.first?.supportsVision == false
                     && snap.models.first?.supportsTools == true
+                    && snap.models.first?.supportsNativeSearch == false
                     && snap.prompts.count == 4
                     && msgs.first?.attachments.isEmpty == true
                     && msgs.first?.sources.isEmpty == true
                     && hits.first?.conversationID == "legacy-conv",
-                    "v1 旧库无缝升级至 v3_web_search 并回填 FTS5")
+                    "v1 旧库无缝升级至 v4_native_search 并回填 FTS5")
     }
 }
 

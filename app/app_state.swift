@@ -78,11 +78,44 @@ final class AppState {
     var thinkingEnabled: Bool {
         (selectedConversation?.thinkingEnabled ?? false) && (selectedModel?.supportsThinking ?? false)
     }
+    enum WebSearchRoute: Equatable {
+        case external(WebSearchProviderKind)
+        case native(NativeSearchStrategy)
+        case unavailable
+    }
+
     var webSearchEnabled: Bool {
         selectedConversation?.webSearchEnabled ?? false
     }
+    var externalWebSearchConfigured: Bool {
+        webSearchSettings.isExternalConfigured(hasKey: webSearchKeyConfigured)
+    }
+    func webSearchRoute(for model: ModelRecord?, provider: ProviderRecord?) -> WebSearchRoute {
+        if externalWebSearchConfigured {
+            return .external(webSearchSettings.provider)
+        }
+        if let model, let provider, model.supportsNativeSearch {
+            return .native(NativeSearchStrategy.detect(provider: provider, model: model))
+        }
+        return .unavailable
+    }
+    var currentWebSearchRoute: WebSearchRoute {
+        let model = selectedModel
+        let provider = model.flatMap { m in providers.first { $0.id == m.providerID } }
+        return webSearchRoute(for: model, provider: provider)
+    }
     var webSearchNeedsKey: Bool {
-        webSearchSettings.provider.requiresAPIKey && !webSearchKeyConfigured
+        currentWebSearchRoute == .unavailable
+    }
+    var webSearchStatusSummary: String {
+        switch currentWebSearchRoute {
+        case .external(let kind):
+            return "\(kind.title)（\(webSearchSettings.triggerMode.title)）"
+        case .native(let strategy):
+            return "模型自带（\(strategy.label)）"
+        case .unavailable:
+            return "未配置"
+        }
     }
     var filteredConversations: [ConversationRecord] {
         let needle = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -643,11 +676,18 @@ final class AppState {
             let useWebSearch = conversation.webSearchEnabled
             let searchSettings = webSearchSettings
             var searchKey: String?
+            var useExternalSearch = false
+            var nativeStrategy: NativeSearchStrategy?
             if useWebSearch {
-                _ = try WebSearchClient.endpoint(for: searchSettings.provider, customBaseURL: searchSettings.customBaseURL)
                 searchKey = try KeychainStore.read(searchSettings.provider.keyReference)
-                if searchSettings.provider.requiresAPIKey, (searchKey == nil || searchKey?.isEmpty == true) {
-                    notice = "请先在「设置 -> 联网」中配置 \(searchSettings.provider.title) 的 API Key。"
+                let hasExternalKey = searchKey.map { !$0.isEmpty } ?? false
+                if searchSettings.isExternalConfigured(hasKey: hasExternalKey) {
+                    _ = try WebSearchClient.endpoint(for: searchSettings.provider, customBaseURL: searchSettings.customBaseURL)
+                    useExternalSearch = true
+                } else if model.supportsNativeSearch {
+                    nativeStrategy = NativeSearchStrategy.detect(provider: provider, model: model)
+                } else {
+                    notice = "请先在「设置 -> 联网」配置搜索引擎 API Key，或在「设置 -> 模型」为当前模型开启「自带联网」。"
                     openSettings(tab: "search")
                     return
                 }
@@ -656,9 +696,10 @@ final class AppState {
             let baseContext = try ContextBuilder.build(messages: historySource, input: input,
                                                        attachments: currentAttachments, dataURIResolver: resolver)
             _ = try ChatClient.request(provider: provider, model: model, key: key,
-                                       messages: baseContext, thinkingEnabled: useThinking)
+                                       messages: baseContext, thinkingEnabled: useThinking,
+                                       nativeSearch: nativeStrategy)
             guard confirmSending(provider) else { return }
-            if useWebSearch { guard confirmWebSearch(searchSettings) else { return } }
+            if useExternalSearch { guard confirmWebSearch(searchSettings) else { return } }
             let turnID = retry?.turnID ?? resentUser?.turnID ?? UUID().uuidString
             let user: MessageRecord?
             if retry == nil && resentUser == nil {
@@ -690,6 +731,8 @@ final class AppState {
             let initialAnswer = answer
             let resolvedModel = model
             let capturedSearchKey = searchKey
+            let capturedUseExternalSearch = useExternalSearch
+            let capturedNativeStrategy = nativeStrategy
             generation = Task {
                 var answer = initialAnswer
                 defer { liveSearchStatus = nil }
@@ -701,7 +744,7 @@ final class AppState {
                         let request = try ChatClient.request(provider: provider, model: resolvedModel, key: key,
                                                              messages: baseContext, thinkingEnabled: useThinking)
                         _ = try await consumeStream(request, answer: &answer, store: store, accumulatedTokens: 0)
-                    } else {
+                    } else if capturedUseExternalSearch {
                         let preferTools = searchSettings.triggerMode == .toolCall
                             || (searchSettings.triggerMode == .auto && resolvedModel.supportsTools)
                         if preferTools {
@@ -721,6 +764,14 @@ final class AppState {
                                 searchKey: capturedSearchKey, answer: &answer, store: store
                             )
                         }
+                    } else if let capturedNativeStrategy {
+                        let isResponses: Bool
+                        if case .responsesWebSearch = capturedNativeStrategy { isResponses = true } else { isResponses = false }
+                        let request = try ChatClient.request(provider: provider, model: resolvedModel, key: key,
+                                                             messages: baseContext, thinkingEnabled: useThinking,
+                                                             nativeSearch: capturedNativeStrategy)
+                        _ = try await consumeStream(request, isResponsesAPI: isResponses,
+                                                    answer: &answer, store: store, accumulatedTokens: 0)
                     }
                     try Task.checkCancellation()
                     guard !answer.content.isEmpty || !answer.reasoning.isEmpty else { throw ChatError.malformedStream }
@@ -751,7 +802,8 @@ final class AppState {
         var tokens: Int?
     }
 
-    private func consumeStream(_ request: URLRequest, answer: inout MessageRecord,
+    private func consumeStream(_ request: URLRequest, isResponsesAPI: Bool = false,
+                               answer: inout MessageRecord,
                                store: ChatStore, accumulatedTokens: Int) async throws -> StreamStepResult {
         var renderedAt = Date.distantPast
         var savedAt = Date()
@@ -759,16 +811,22 @@ final class AppState {
         var stepTokens: Int?
         var stepFinish: String?
         var accumulator = ToolCallAccumulator()
-        for try await event in client.stream(request) {
+        for try await event in client.stream(request, isResponsesAPI: isResponsesAPI) {
             try Task.checkCancellation()
             switch event {
             case .text(let text):
+                if liveSearchStatus != nil { liveSearchStatus = nil }
                 stepText += text
                 answer.content += text
             case .reasoning(let text):
+                if liveSearchStatus != nil { liveSearchStatus = nil }
                 answer.reasoning += text
             case .toolCall(let delta):
                 accumulator.append(delta)
+            case .searchStatus(let status):
+                liveSearchStatus = status
+            case .source(let source):
+                mergeSources([source], query: "", into: &answer)
             case .finish(let reason):
                 stepFinish = reason
                 answer.finishReason = reason
