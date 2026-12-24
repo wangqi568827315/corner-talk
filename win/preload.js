@@ -41,6 +41,12 @@ contextBridge.exposeInMainWorld('cornerTalk', {
     ipcRenderer.on('state', listener);
     return () => ipcRenderer.removeListener('state', listener);
   },
+  /** 流式增量补丁（只含正在生成的那条消息），避免频繁重发全量快照。 */
+  onPatch: (callback) => {
+    const listener = (_event, patch) => callback(patch);
+    ipcRenderer.on('patch', listener);
+    return () => ipcRenderer.removeListener('patch', listener);
+  },
   onAsk: (callback) => {
     const listener = (_event, question) => callback(question);
     ipcRenderer.on('ui:ask', listener);
@@ -63,6 +69,8 @@ contextBridge.exposeInMainWorld('cornerTalk', {
     resizeStart: (edges) => ipcRenderer.send('chat:resizeStart', { edges }),
     resizeMove: (delta) => ipcRenderer.send('chat:resizeMove', { delta }),
     resizeEnd: () => ipcRenderer.send('chat:resizeEnd'),
+    /** 弹窗开合上报：主进程据此在弹窗期间不因失焦自动收起聊天窗口。 */
+    modal: (open) => ipcRenderer.send('ui:modal', { open: Boolean(open) }),
   },
   renderMarkdown,
   /** 联网工具摘要：搜索/阅读次数、步骤文案与来源列表（纯函数，渲染层只做展示）。 */

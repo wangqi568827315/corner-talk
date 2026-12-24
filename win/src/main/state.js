@@ -18,6 +18,8 @@ const { THEMES } = require('../shared/themes');
 const SHORTCUT_KEYS = ['Space', 'K', 'J', 'Enter'];
 const SHORTCUT_MODIFIERS = ['Alt', 'CtrlAlt', 'CtrlShift'];
 const NOTICE_PROVIDER_CONSENT = 'providerConsent';
+/** 已同意发送的地址记录上限（按最近使用保留），避免长时间运行后无限增长。 */
+const APPROVED_ENDPOINT_LIMIT = 64;
 
 /**
  * 主进程状态中枢，对应 macOS 版 app/app_state.swift 的 AppState。
@@ -35,6 +37,13 @@ class AppState {
     this.dialogs = deps.dialogs || null;
     this.askUI = deps.askUI || null;
     this.onState = deps.onState || (() => {});
+    // 长时运行的关键：没有任何可见窗口时不必构造全量快照（全部会话 + 全部消息），
+    // 只推图标需要的几个字段，避免后台挂着时每 40ms 序列化一遍大对象。
+    this.canBroadcast = deps.canBroadcast || null;
+    this.onIconState = deps.onIconState || null;
+    // 流式生成期间只推「正在生成的那条消息」补丁，避免每 40ms 重发整个会话与消息列表。
+    this.onPatch = deps.onPatch || null;
+    this.emitSeq = 0;
     this.onOpenSettings = deps.onOpenSettings || null;
     this.onResetIconPosition = deps.onResetIconPosition || null;
     this.onHide = deps.onHide || null;
@@ -277,6 +286,7 @@ class AppState {
     const searchSnippets = {};
     for (const hit of this.searchHits) searchSnippets[hit.conversationID] = hit.snippet;
     return {
+      seq: this.emitSeq,
       version: this.version,
       conversations: this.conversations,
       providers: this.providers,
@@ -325,10 +335,54 @@ class AppState {
 
   emit() {
     try {
+      this.emitSeq += 1;
+      if (this.canBroadcast && !this.canBroadcast()) {
+        // 聊天窗与设置窗都不可见：跳过全量快照，只更新悬浮图标（生成中/主题/锁定）。
+        if (this.onIconState) this.onIconState(this.iconState());
+        return;
+      }
       this.onState(this.viewState());
     } catch {
       // 窗口已销毁时忽略广播失败
     }
+  }
+
+  /**
+   * 流式增量推送：只带正在生成的那条消息与几个派生字段。
+   * 长时间生成、对话很长时，这比每 40ms 重发全量快照省下数量级的 IPC 与重渲染开销。
+   */
+  emitPatch(message) {
+    try {
+      this.emitSeq += 1;
+      if (this.canBroadcast && !this.canBroadcast()) {
+        if (this.onIconState) this.onIconState(this.iconState());
+        return;
+      }
+      if (!this.onPatch) {
+        this.onState(this.viewState());
+        return;
+      }
+      this.onPatch({
+        seq: this.emitSeq,
+        message: { ...message },
+        contextUsage: this.contextUsage,
+        activeConversationID: this.activeConversationID,
+        isGenerating: this.isGenerating,
+        isCurrentGenerating: this.isCurrentGenerating,
+      });
+    } catch {
+      // 窗口已销毁时忽略广播失败
+    }
+  }
+
+  /** 悬浮图标只需要这几个字段，避免为它构造全量快照。 */
+  iconState() {
+    return {
+      theme: this.theme,
+      iconLocked: this.iconLocked,
+      isGenerating: this.isGenerating,
+      isCurrentGenerating: this.isCurrentGenerating,
+    };
   }
 
   // ---------- 启动与重载 ----------
@@ -1175,8 +1229,9 @@ class AppState {
       agreed = false;
     }
     if (!agreed) return false;
-    const next = Array.isArray(approved) ? [...approved, consentID] : [consentID];
-    this.prefs.set('approvedEndpoints', next);
+    // 去重并封顶：长时间使用、频繁换地址时，同意记录不会无限膨胀。
+    const previous = Array.isArray(approved) ? approved.filter((item) => typeof item === 'string' && item !== consentID) : [];
+    this.prefs.set('approvedEndpoints', [...previous, consentID].slice(-APPROVED_ENDPOINT_LIMIT));
     return true;
   }
 
@@ -1355,11 +1410,14 @@ class AppState {
         else if (event.type === 'finish') answer.finishReason = event.value;
         else if (event.type === 'usage') answer.totalTokens = event.value;
         const now = Date.now();
-        if (now - renderedAt >= 40) {
+        // 窗口可见时保持 40ms 的流畅打字效果；后台生成（窗口收起）时降到 400ms，
+        // 避免长时挂机时主进程与渲染层空转。
+        const interval = !this.canBroadcast || this.canBroadcast() ? 40 : 400;
+        if (now - renderedAt >= interval) {
           this.liveMessage = { ...answer };
           this.display({ ...answer });
           renderedAt = now;
-          this.emit();
+          this.emitPatch(answer);
         }
         if (now - savedAt >= 700) {
           store.saveMessage(answer);

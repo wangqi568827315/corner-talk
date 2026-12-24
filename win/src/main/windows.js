@@ -11,6 +11,14 @@ const { appMenuTemplate } = require('../shared/app-menu');
 const MODIFIER_ACCELERATORS = { Alt: 'Alt', CtrlAlt: 'CommandOrControl+Alt', CtrlShift: 'CommandOrControl+Shift' };
 const KEY_ACCELERATORS = { Space: 'Space', K: 'K', J: 'J', Enter: 'Return' };
 
+/** 拖动 / 缩放会话超过这个时间仍没有结束事件，就视为残留并丢弃（防止「点不动」）。 */
+const STALE_SESSION_MS = 20000;
+/** 原生菜单被系统打断时 callback 可能不触发，超过这个时间强制把图标窗口恢复成不可聚焦。 */
+const ICON_MENU_STALE_MS = 8000;
+/** 主进程向渲染层提问的兜底超时：没人应答就按拒绝收尾，绝不让发送流程永久挂起。 */
+const ASK_TIMEOUT_MS = 180000;
+const HOUSEKEEPING_INTERVAL_MS = 60000;
+
 /**
  * 窗口协调器（对应 macOS 版 windows/window_coordinator.swift）：
  * - 右下角悬浮图标窗口（48×48 视觉尺寸，透明无边框、不可聚焦、不占任务栏）
@@ -54,6 +62,10 @@ class WindowCoordinator {
     this.hotKeyAccelerator = null;
     this.pendingAsks = new Map();
     this.askSeq = 0;
+    this.iconMenuOpenAt = 0;
+    this.iconMenuTimer = null;
+    this.iconStateSig = null;
+    this.housekeepingTimer = null;
   }
 
   // ---------- 初始化 ----------
@@ -67,12 +79,35 @@ class WindowCoordinator {
     this.applyTheme();
     nativeTheme.on('updated', () => {
       this.applyTheme();
-      this.broadcastState(this.state.viewState());
+      this.state.emit();
     });
     screen.on('display-removed', () => this.handleDisplayChange());
     screen.on('display-added', () => this.handleDisplayChange());
     screen.on('display-metrics-changed', () => this.handleDisplayChange());
     this.iconWindow.showInactive();
+    this.startHousekeeping();
+  }
+
+  /**
+   * 定期自愈：长时间挂着时清理各种残留状态。
+   * 拖动 / 缩放会话丢失结束事件、图标窗口停在「可聚焦」、询问无人应答，都会让功能看起来失灵。
+   */
+  startHousekeeping() {
+    if (this.housekeepingTimer) clearInterval(this.housekeepingTimer);
+    this.housekeepingTimer = setInterval(() => this.housekeep(), HOUSEKEEPING_INTERVAL_MS);
+    if (typeof this.housekeepingTimer.unref === 'function') this.housekeepingTimer.unref();
+  }
+
+  housekeep() {
+    const now = Date.now();
+    if (this.iconDrag && now - this.iconDrag.startedAt > STALE_SESSION_MS) this.iconDrag = null;
+    if (this.resizeSession && now - this.resizeSession.startedAt > STALE_SESSION_MS) this.resizeSession = null;
+    if (this.iconMenuOpenAt && now - this.iconMenuOpenAt > ICON_MENU_STALE_MS) this.restoreIconFocusable();
+    for (const [id, entry] of [...this.pendingAsks]) {
+      if (entry.deadline && now > entry.deadline) this.settleAsk(id, false);
+    }
+    // 图标状态可能被漏推（例如窗口重建后），定期对齐一次，代价只有几个字段。
+    this.sendIconState();
   }
 
   createIconWindow() {
@@ -94,6 +129,10 @@ class WindowCoordinator {
     this.iconWindow.webContents.once('did-finish-load', () => {
       this.iconLoaded = true;
       this.sendIconState();
+    });
+    // 菜单关闭后焦点可能落回图标窗口；无论菜单 callback 有没有触发，失焦时都把「可聚焦」收回来。
+    this.iconWindow.on('blur', () => {
+      if (this.iconMenuOpenAt && Date.now() - this.iconMenuOpenAt > 400) this.restoreIconFocusable();
     });
     this.iconWindow.loadFile(path.join(this.rendererDir, 'icon.html'));
   }
@@ -177,9 +216,7 @@ class WindowCoordinator {
     const options = {
       window: this.iconWindow,
       callback: () => {
-        if (this.iconWindow && !this.iconWindow.isDestroyed()) {
-          try { this.iconWindow.setFocusable(false); } catch { /* 忽略 */ }
-        }
+        this.restoreIconFocusable();
         // 菜单里选了「打开 / 新建对话」时，把焦点交还给聊天窗口，避免它失焦后被收起。
         if (this.chatWindow && !this.chatWindow.isDestroyed() && this.chatWindow.isVisible()) {
           try { this.chatWindow.focus(); } catch { /* 忽略 */ }
@@ -193,7 +230,25 @@ class WindowCoordinator {
       options.y = Math.round(y - bounds.y);
     }
     try { this.iconWindow.setFocusable(true); } catch { /* 忽略 */ }
+    this.iconMenuOpenAt = Date.now();
+    if (this.iconMenuTimer) clearTimeout(this.iconMenuTimer);
+    // 菜单被系统打断（Alt+Tab、Win 键、焦点被抢）时 callback 可能不触发，
+    // 那样图标窗口会永久停在「可聚焦」状态：抢焦点、点开后聊天立刻失焦收起。兜底定时恢复。
+    this.iconMenuTimer = setTimeout(() => this.restoreIconFocusable(), ICON_MENU_STALE_MS);
+    if (typeof this.iconMenuTimer.unref === 'function') this.iconMenuTimer.unref();
     Menu.buildFromTemplate(this.buildAppMenu()).popup(options);
+  }
+
+  /** 把图标窗口恢复成不可聚焦（菜单弹出期间的临时状态必须收回）。 */
+  restoreIconFocusable() {
+    this.iconMenuOpenAt = 0;
+    if (this.iconMenuTimer) {
+      clearTimeout(this.iconMenuTimer);
+      this.iconMenuTimer = null;
+    }
+    if (this.iconWindow && !this.iconWindow.isDestroyed()) {
+      try { this.iconWindow.setFocusable(false); } catch { /* 忽略 */ }
+    }
   }
 
   /** 由 main.js 注入退出流程（先落盘再真正退出）。 */
@@ -210,6 +265,8 @@ class WindowCoordinator {
 
   showChat() {
     if (!this.chatWindow) return;
+    // 无论之前图标窗口是否停在「可聚焦」，打开聊天前都复位，避免聊天一显示就失焦收起。
+    this.restoreIconFocusable();
     this.positionChat();
     // 从托盘 / 悬浮图标右键菜单打开时，菜单关闭会让焦点短暂回到宿主窗口，
     // 聊天窗口随即失焦并被 blur 逻辑收起。这里给一个很短的保护期，避免「闪一下就没了」。
@@ -352,11 +409,16 @@ class WindowCoordinator {
       edges: Array.isArray(edges) ? edges : [],
       minSize: this.minSizeForChat(workArea),
       maxSize: { width: workArea.width, height: workArea.height },
+      startedAt: Date.now(),
     };
   }
 
   moveChatResize(delta) {
     if (!this.resizeSession) return;
+    if (Date.now() - this.resizeSession.startedAt > STALE_SESSION_MS) {
+      this.resizeSession = null;
+      return;
+    }
     const session = this.resizeSession;
     const frame = WP.resizedFrame({
       startFrame: session.startFrame,
@@ -444,8 +506,16 @@ class WindowCoordinator {
   sendStateTo(win, snapshot) {
     if (!win || win.isDestroyed()) return;
     if (win.webContents.isLoading()) {
+      // 加载期间只保留最新一帧：反复注册 once 监听会把大快照堆在闭包里。
+      if (win._pendingState) {
+        win._pendingState.snapshot = snapshot;
+        return;
+      }
+      win._pendingState = { snapshot };
       win.webContents.once('did-finish-load', () => {
-        if (!win.isDestroyed()) win.webContents.send('state', snapshot);
+        const pending = win._pendingState;
+        win._pendingState = null;
+        if (!win.isDestroyed() && pending) win.webContents.send('state', pending.snapshot);
       });
       return;
     }
@@ -454,16 +524,24 @@ class WindowCoordinator {
 
   sendIconState() {
     if (!this.iconWindow || this.iconWindow.isDestroyed() || !this.iconLoaded) return;
-    this.iconWindow.webContents.send('state', {
-      theme: this.state.theme,
-      iconLocked: this.state.iconLocked,
-      isGenerating: this.state.isGenerating,
-      isCurrentGenerating: this.state.isCurrentGenerating,
-    });
+    const snapshot = this.state.iconState();
+    const sig = JSON.stringify(snapshot);
+    if (sig === this.iconStateSig) return; // 状态没变就不推，避免长时挂机时无意义 IPC
+    this.iconStateSig = sig;
+    this.iconWindow.webContents.send('state', snapshot);
+  }
+
+  /** 是否存在需要完整快照的可见窗口（隐藏窗口不接收推送，显示时再补发）。 */
+  hasVisibleConsumers() {
+    const chatVisible = Boolean(this.chatWindow && !this.chatWindow.isDestroyed()
+      && this.chatLoaded && this.chatWindow.isVisible());
+    const settingsVisible = Boolean(this.settingsWindow && !this.settingsWindow.isDestroyed()
+      && this.settingsLoaded && this.settingsWindow.isVisible());
+    return chatVisible || settingsVisible;
   }
 
   broadcastState(snapshot) {
-    if (this.chatLoaded && this.chatWindow && !this.chatWindow.isDestroyed()) {
+    if (this.chatLoaded && this.chatWindow && !this.chatWindow.isDestroyed() && this.chatWindow.isVisible()) {
       this.chatWindow.webContents.send('state', snapshot);
     }
     if (this.settingsLoaded && this.settingsWindow && !this.settingsWindow.isDestroyed() && this.settingsWindow.isVisible()) {
@@ -472,16 +550,32 @@ class WindowCoordinator {
     this.sendIconState();
   }
 
+  /** 流式增量：只发给可见的聊天窗口（设置窗口不需要生成中的消息）。 */
+  broadcastPatch(patch) {
+    if (this.chatLoaded && this.chatWindow && !this.chatWindow.isDestroyed() && this.chatWindow.isVisible()) {
+      this.chatWindow.webContents.send('patch', patch);
+    }
+    this.sendIconState();
+  }
+
   // ---------- 主进程 → 聊天渲染层的确认询问 ----------
 
-  askChat(question) {
+  askChat(question, timeoutMs = ASK_TIMEOUT_MS) {
     return new Promise((resolve) => {
       if (!this.chatWindow || this.chatWindow.isDestroyed()) {
         resolve(false);
         return;
       }
+      // 同一时刻只保留一个待答复的询问：旧的按「拒绝」收尾，避免主进程里堆积永不结束的 Promise。
+      this.cancelPendingAsks();
       const id = ++this.askSeq;
-      this.pendingAsks.set(id, resolve);
+      const entry = { resolve, timer: null, deadline: 0 };
+      if (timeoutMs > 0) {
+        entry.deadline = Date.now() + timeoutMs;
+        entry.timer = setTimeout(() => this.settleAsk(id, false), timeoutMs);
+        if (typeof entry.timer.unref === 'function') entry.timer.unref();
+      }
+      this.pendingAsks.set(id, entry);
       if (!this.chatWindow.isVisible()) this.showChat();
       const send = () => {
         if (this.chatWindow && !this.chatWindow.isDestroyed()) this.chatWindow.webContents.send('ui:ask', { ...question, id });
@@ -489,6 +583,18 @@ class WindowCoordinator {
       if (this.chatLoaded) send();
       else this.chatWindow.webContents.once('did-finish-load', send);
     });
+  }
+
+  settleAsk(id, value) {
+    const entry = this.pendingAsks.get(id);
+    if (!entry) return;
+    this.pendingAsks.delete(id);
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.resolve(Boolean(value));
+  }
+
+  cancelPendingAsks() {
+    for (const id of [...this.pendingAsks.keys()]) this.settleAsk(id, false);
   }
 
   // ---------- 全局快捷键 ----------
@@ -532,10 +638,16 @@ class WindowCoordinator {
         startCursor: cursor,
         startVisual: WP.visualIconRect(this.iconWindow.getBounds()),
         moved: false,
+        startedAt: Date.now(),
       };
     });
     ipcMain.on('icon:dragMove', () => {
       if (!this.iconDrag || !this.iconWindow) return;
+      // 会话陈旧（结束事件丢失）就丢弃，避免之后所有点击都被当成拖动收尾。
+      if (Date.now() - this.iconDrag.startedAt > STALE_SESSION_MS) {
+        this.iconDrag = null;
+        return;
+      }
       this.iconDrag.moved = true;
       const cursor = screen.getCursorScreenPoint();
       const displays = screen.getAllDisplays();
@@ -564,15 +676,17 @@ class WindowCoordinator {
       // 图标解锁时渲染层按下就会先发 dragStart；没拖动就松手时它发的是 click。
       // 旧实现这里直接 return，导致单击被吞掉，而且 iconDrag 永远不清除，之后所有单击都失效。
       if (this.iconDrag) {
+        const stale = Date.now() - this.iconDrag.startedAt > STALE_SESSION_MS;
         const moved = this.iconDrag.moved;
         this.iconDrag = null;
         // 真的拖动过却还收到 click：按拖动收尾处理，不再切换聊天窗口。
-        if (moved) {
+        if (moved && !stale) {
           this.saveIconPosition();
           this.positionChat();
           return;
         }
       }
+      this.restoreIconFocusable();
       this.toggleChat();
     });
     ipcMain.on('icon:contextMenu', (_event, payload) => this.popupIconMenu(payload));
@@ -581,13 +695,16 @@ class WindowCoordinator {
     ipcMain.on('chat:resizeMove', (_event, payload) => this.moveChatResize(payload?.delta));
     ipcMain.on('chat:resizeEnd', () => this.endChatResize());
 
+    // 渲染层弹窗（确认发送等）打开期间不允许点击外部自动收起，否则弹窗会随窗口一起消失，
+    // 主进程的询问就永远等不到答复，发送流程会卡死。
+    ipcMain.on('ui:modal', (_event, payload) => {
+      const open = Boolean(payload && payload.open);
+      this.modalCount = Math.max(0, this.modalCount + (open ? 1 : -1));
+    });
+
     ipcMain.on('ui:answer', (_event, payload) => {
-      const id = payload && payload.id;
-      const resolve = this.pendingAsks.get(id);
-      if (resolve) {
-        this.pendingAsks.delete(id);
-        resolve(Boolean(payload.value));
-      }
+      if (!payload) return;
+      this.settleAsk(payload.id, payload.value);
     });
   }
 
@@ -595,8 +712,15 @@ class WindowCoordinator {
 
   prepareQuit() {
     this.quitting = true;
-    for (const resolve of this.pendingAsks.values()) resolve(false);
-    this.pendingAsks.clear();
+    if (this.housekeepingTimer) {
+      clearInterval(this.housekeepingTimer);
+      this.housekeepingTimer = null;
+    }
+    if (this.iconMenuTimer) {
+      clearTimeout(this.iconMenuTimer);
+      this.iconMenuTimer = null;
+    }
+    this.cancelPendingAsks();
     try { globalShortcut.unregisterAll(); } catch { /* 忽略 */ }
     this.hotKeyRegistered = false;
     if (this.tray) {

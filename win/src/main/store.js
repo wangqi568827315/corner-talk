@@ -53,9 +53,25 @@ class ChatStore {
     }
     this.path = dbPath;
     this.db = new DatabaseSync(dbPath);
+    this.statements = new Map();
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
+    // 迁移期间的 DDL 会让已缓存语句失效，统一清掉再进入运行期。
+    this.statements.clear();
     this.recoverInterrupted();
+  }
+
+  /**
+   * 带缓存的 prepare：长时间运行时每次读写都新建语句会持续累积句柄与内存。
+   * 同一 SQL 只准备一次，重复使用（node:sqlite 的语句可安全复用）。
+   */
+  prep(sql) {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
   }
 
   static defaultPath(appDataDir) {
@@ -76,7 +92,7 @@ class ChatStore {
   }
 
   hasMigration(name) {
-    const row = this.db.prepare('SELECT 1 AS ok FROM schema_migrations WHERE name = ?').get(name);
+    const row = this.prep('SELECT 1 AS ok FROM schema_migrations WHERE name = ?').get(name);
     return Boolean(row);
   }
 
@@ -84,7 +100,7 @@ class ChatStore {
     if (this.hasMigration(name)) return;
     this.tx(() => {
       fn();
-      this.db.prepare('INSERT INTO schema_migrations (name, appliedAt) VALUES (?, ?)').run(name, new Date().toISOString());
+      this.prep('INSERT INTO schema_migrations (name, appliedAt) VALUES (?, ?)').run(name, new Date().toISOString());
     });
   }
 
@@ -97,7 +113,7 @@ class ChatStore {
   }
 
   hasColumn(table, column) {
-    return this.db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === column);
+    return this.prep(`PRAGMA table_info(${table})`).all().some((row) => row.name === column);
   }
 
   addColumnIfMissing(table, column, definition) {
@@ -151,9 +167,9 @@ class ChatStore {
       CREATE INDEX idx_messages_conversationID ON messages(conversationID);
       CREATE INDEX idx_messages_turnID ON messages(turnID);
     `);
-    const insertProvider = this.db.prepare('INSERT INTO providers (id, kind, name, baseURL, enabled) VALUES (?, ?, ?, ?, ?)');
+    const insertProvider = this.prep('INSERT INTO providers (id, kind, name, baseURL, enabled) VALUES (?, ?, ?, ?, ?)');
     for (const p of DEFAULT_PROVIDERS) insertProvider.run(p.id, p.kind, p.name, p.baseURL, bool(p.enabled));
-    const insertModel = this.db.prepare(
+    const insertModel = this.prep(
       'INSERT INTO models (id, providerID, name, modelID, enabled, isDefault, supportsThinking) VALUES (?, ?, ?, ?, ?, ?, ?)');
     for (const m of DEFAULT_MODELS) insertModel.run(m.id, m.providerID, m.name, m.modelID, bool(m.enabled), bool(m.isDefault), bool(m.supportsThinking));
   }
@@ -175,7 +191,7 @@ class ChatStore {
         sortOrder INTEGER NOT NULL DEFAULT 0
       );
     `);
-    const insertPrompt = this.db.prepare(`INSERT INTO prompts
+    const insertPrompt = this.prep(`INSERT INTO prompts
       (id, title, subtitle, slashCommand, symbol, template, pinnedToWelcome, sortOrder) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
     for (const p of DEFAULT_PROMPTS) {
       insertPrompt.run(p.id, p.title, p.subtitle, p.slashCommand, p.symbol, p.template, bool(p.pinnedToWelcome), p.sortOrder);
@@ -220,11 +236,12 @@ class ChatStore {
   }
 
   recoverInterrupted() {
-    this.db.prepare("UPDATE messages SET status = 'interrupted', error = ? WHERE status = 'generating'")
+    this.prep("UPDATE messages SET status = 'interrupted', error = ? WHERE status = 'generating'")
       .run('应用在回答完成前退出，可手动重试。');
   }
 
   close() {
+    this.statements.clear();
     try { this.db.close(); } catch { /* 已关闭 */ }
   }
 
@@ -276,16 +293,16 @@ class ChatStore {
   // ---------- 读取 ----------
 
   snapshot() {
-    const conversations = this.db.prepare('SELECT * FROM conversations ORDER BY isPinned DESC, updatedAt DESC')
+    const conversations = this.prep('SELECT * FROM conversations ORDER BY isPinned DESC, updatedAt DESC')
       .all().map((row) => this.mapConversation(row));
-    const providers = this.db.prepare('SELECT * FROM providers ORDER BY id').all().map((row) => this.mapProvider(row));
-    const models = this.db.prepare('SELECT * FROM models ORDER BY name').all().map((row) => this.mapModel(row));
-    const prompts = this.db.prepare('SELECT * FROM prompts ORDER BY sortOrder, title').all().map((row) => this.mapPrompt(row));
+    const providers = this.prep('SELECT * FROM providers ORDER BY id').all().map((row) => this.mapProvider(row));
+    const models = this.prep('SELECT * FROM models ORDER BY name').all().map((row) => this.mapModel(row));
+    const prompts = this.prep('SELECT * FROM prompts ORDER BY sortOrder, title').all().map((row) => this.mapPrompt(row));
     return { conversations, providers, models, prompts };
   }
 
   messages(conversationID) {
-    return this.db.prepare('SELECT * FROM messages WHERE conversationID = ? ORDER BY createdAt, rowid')
+    return this.prep('SELECT * FROM messages WHERE conversationID = ? ORDER BY createdAt, rowid')
       .all(conversationID).map((row) => this.mapMessage(row));
   }
 
@@ -294,7 +311,7 @@ class ChatStore {
   upsert(table, columns, values) {
     const placeholders = columns.map(() => '?').join(', ');
     const updates = columns.filter((c) => c !== 'id').map((c) => `${c} = excluded.${c}`).join(', ');
-    this.db.prepare(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${placeholders})
+    this.prep(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${placeholders})
       ON CONFLICT(id) DO UPDATE SET ${updates}`).run(...values);
   }
 
@@ -307,7 +324,7 @@ class ChatStore {
   }
 
   saveDraft(draft, conversationID) {
-    this.db.prepare('UPDATE conversations SET draft = ? WHERE id = ?').run(draft, conversationID);
+    this.prep('UPDATE conversations SET draft = ? WHERE id = ?').run(draft, conversationID);
   }
 
   saveMessage(message) {
@@ -332,43 +349,43 @@ class ChatStore {
 
   deleteConversation(id) {
     return this.tx(() => {
-      const attachments = this.db.prepare('SELECT attachments FROM messages WHERE conversationID = ?').all(id)
+      const attachments = this.prep('SELECT attachments FROM messages WHERE conversationID = ?').all(id)
         .flatMap((row) => { try { return JSON.parse(row.attachments || '[]'); } catch { return []; } });
-      this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
+      this.prep('DELETE FROM conversations WHERE id = ?').run(id);
       return attachments;
     });
   }
 
   deleteMessage(id) {
     return this.tx(() => {
-      const row = this.db.prepare('SELECT attachments FROM messages WHERE id = ?').get(id);
+      const row = this.prep('SELECT attachments FROM messages WHERE id = ?').get(id);
       let attachments = [];
       if (row) { try { attachments = JSON.parse(row.attachments || '[]'); } catch { attachments = []; } }
-      this.db.prepare('DELETE FROM messages WHERE id = ?').run(id);
+      this.prep('DELETE FROM messages WHERE id = ?').run(id);
       return attachments;
     });
   }
 
   deleteTurn(conversationID, turnID) {
     return this.tx(() => {
-      const rows = this.db.prepare('SELECT id, attachments FROM messages WHERE conversationID = ? AND turnID = ?')
+      const rows = this.prep('SELECT id, attachments FROM messages WHERE conversationID = ? AND turnID = ?')
         .all(conversationID, turnID);
       const attachments = rows.flatMap((row) => { try { return JSON.parse(row.attachments || '[]'); } catch { return []; } });
-      this.db.prepare('DELETE FROM messages WHERE conversationID = ? AND turnID = ?').run(conversationID, turnID);
+      this.prep('DELETE FROM messages WHERE conversationID = ? AND turnID = ?').run(conversationID, turnID);
       return attachments;
     });
   }
 
   deleteMessagesAfter(conversationID, messageID, inclusive) {
     return this.tx(() => {
-      const ordered = this.db.prepare('SELECT id, attachments FROM messages WHERE conversationID = ? ORDER BY createdAt, rowid')
+      const ordered = this.prep('SELECT id, attachments FROM messages WHERE conversationID = ? ORDER BY createdAt, rowid')
         .all(conversationID);
       const index = ordered.findIndex((row) => row.id === messageID);
       if (index < 0) return [];
       const start = inclusive ? index : index + 1;
       if (start >= ordered.length) return [];
       const doomed = ordered.slice(start);
-      const remove = this.db.prepare('DELETE FROM messages WHERE id = ?');
+      const remove = this.prep('DELETE FROM messages WHERE id = ?');
       for (const row of doomed) remove.run(row.id);
       return doomed.flatMap((row) => { try { return JSON.parse(row.attachments || '[]'); } catch { return []; } });
     });
@@ -381,7 +398,7 @@ class ChatStore {
     const hits = new Map();
     const order = [];
     const lowerNeedle = needle.toLowerCase();
-    const conversations = this.db.prepare('SELECT id, title FROM conversations ORDER BY isPinned DESC, updatedAt DESC').all();
+    const conversations = this.prep('SELECT id, title FROM conversations ORDER BY isPinned DESC, updatedAt DESC').all();
     for (const conv of conversations) {
       if (String(conv.title).toLowerCase().includes(lowerNeedle) || String(conv.title).toLocaleLowerCase().includes(lowerNeedle)) {
         hits.set(conv.id, null);
@@ -392,12 +409,12 @@ class ChatStore {
     if (Array.from(needle).length >= 3) {
       const escaped = needle.replace(/"/g, '""');
       const ftsQuery = `"${escaped}"`;
-      rows = this.db.prepare('SELECT conversationID, content FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rowid DESC')
+      rows = this.prep('SELECT conversationID, content FROM messages_fts WHERE messages_fts MATCH ? ORDER BY rowid DESC')
         .all(ftsQuery);
     } else {
       const escapedLike = needle.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
       const like = `%${escapedLike}%`;
-      rows = this.db.prepare(`SELECT conversationID, content FROM messages
+      rows = this.prep(`SELECT conversationID, content FROM messages
         WHERE role != 'divider' AND content LIKE ? ESCAPE '\\' ORDER BY createdAt DESC, rowid DESC`).all(like);
     }
     for (const row of rows) {
@@ -420,19 +437,19 @@ class ChatStore {
   }
 
   providerInUse(id) {
-    const models = this.db.prepare('SELECT COUNT(*) AS n FROM models WHERE providerID = ?').get(id).n;
-    const messages = this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE providerID = ?').get(id).n;
+    const models = this.prep('SELECT COUNT(*) AS n FROM models WHERE providerID = ?').get(id).n;
+    const messages = this.prep('SELECT COUNT(*) AS n FROM messages WHERE providerID = ?').get(id).n;
     return Number(models) > 0 || Number(messages) > 0;
   }
 
   deleteProvider(id) {
     return this.tx(() => {
-      const row = this.db.prepare('SELECT * FROM providers WHERE id = ?').get(id);
+      const row = this.prep('SELECT * FROM providers WHERE id = ?').get(id);
       if (!row || row.kind !== 'custom') return false;
-      const models = Number(this.db.prepare('SELECT COUNT(*) AS n FROM models WHERE providerID = ?').get(id).n);
-      const messages = Number(this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE providerID = ?').get(id).n);
+      const models = Number(this.prep('SELECT COUNT(*) AS n FROM models WHERE providerID = ?').get(id).n);
+      const messages = Number(this.prep('SELECT COUNT(*) AS n FROM messages WHERE providerID = ?').get(id).n);
       if (models > 0 || messages > 0) return false;
-      const result = this.db.prepare('DELETE FROM providers WHERE id = ?').run(id);
+      const result = this.prep('DELETE FROM providers WHERE id = ?').run(id);
       return Number(result.changes) > 0;
     });
   }
@@ -454,28 +471,28 @@ class ChatStore {
    */
   deleteModel(id, fallbackID = null) {
     return this.tx(() => {
-      const row = this.db.prepare('SELECT * FROM models WHERE id = ?').get(id);
+      const row = this.prep('SELECT * FROM models WHERE id = ?').get(id);
       if (!row) return { removed: false, reason: 'notFound' };
-      const total = Number(this.db.prepare('SELECT COUNT(*) AS n FROM models').get().n);
+      const total = Number(this.prep('SELECT COUNT(*) AS n FROM models').get().n);
       if (total <= 1) return { removed: false, reason: 'last' };
       const fallback = fallbackID && fallbackID !== id
-        ? this.db.prepare('SELECT * FROM models WHERE id = ?').get(fallbackID)
+        ? this.prep('SELECT * FROM models WHERE id = ?').get(fallbackID)
         : null;
       if (!fallback) return { removed: false, reason: 'noFallback' };
       const movedConversations = Number(
-        this.db.prepare('UPDATE conversations SET modelID = ? WHERE modelID = ?').run(fallback.id, id).changes,
+        this.prep('UPDATE conversations SET modelID = ? WHERE modelID = ?').run(fallback.id, id).changes,
       );
       const movedMessages = Number(
-        this.db.prepare('UPDATE messages SET modelID = ?, providerID = ? WHERE modelID = ?')
+        this.prep('UPDATE messages SET modelID = ?, providerID = ? WHERE modelID = ?')
           .run(fallback.id, fallback.providerID, id).changes,
       );
-      if (row.isDefault) this.db.prepare('UPDATE models SET isDefault = 1 WHERE id = ?').run(fallback.id);
-      this.db.prepare('DELETE FROM models WHERE id = ?').run(id);
-      const currentDefault = this.db.prepare('SELECT id FROM models WHERE isDefault = 1').get();
+      if (row.isDefault) this.prep('UPDATE models SET isDefault = 1 WHERE id = ?').run(fallback.id);
+      this.prep('DELETE FROM models WHERE id = ?').run(id);
+      const currentDefault = this.prep('SELECT id FROM models WHERE isDefault = 1').get();
       if (!currentDefault) {
-        const next = this.db.prepare('SELECT id FROM models WHERE enabled = 1 ORDER BY rowid LIMIT 1').get()
-          || this.db.prepare('SELECT id FROM models ORDER BY rowid LIMIT 1').get();
-        if (next) this.db.prepare('UPDATE models SET isDefault = 1 WHERE id = ?').run(next.id);
+        const next = this.prep('SELECT id FROM models WHERE enabled = 1 ORDER BY rowid LIMIT 1').get()
+          || this.prep('SELECT id FROM models ORDER BY rowid LIMIT 1').get();
+        if (next) this.prep('UPDATE models SET isDefault = 1 WHERE id = ?').run(next.id);
       }
       return {
         removed: true, fallbackID: fallback.id, movedConversations, movedMessages,
@@ -491,13 +508,13 @@ class ChatStore {
   }
 
   deletePrompt(id) {
-    this.db.prepare('DELETE FROM prompts WHERE id = ?').run(id);
+    this.prep('DELETE FROM prompts WHERE id = ?').run(id);
   }
 
   resetDefaultPrompts() {
     this.tx(() => {
       this.db.exec('DELETE FROM prompts');
-      const insertPrompt = this.db.prepare(`INSERT INTO prompts
+      const insertPrompt = this.prep(`INSERT INTO prompts
         (id, title, subtitle, slashCommand, symbol, template, pinnedToWelcome, sortOrder) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
       for (const p of DEFAULT_PROMPTS) {
         insertPrompt.run(p.id, p.title, p.subtitle, p.slashCommand, p.symbol, p.template, bool(p.pinnedToWelcome), p.sortOrder);

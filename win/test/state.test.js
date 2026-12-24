@@ -50,7 +50,7 @@ function createHarness(overrides = {}) {
     remove: (list) => { saved.push(...(list || []).map((item) => item.filename)); },
     image: () => null,
   };
-  const calls = { specs: [], asked: [], opens: [], copied: [], layout: 0, theme: [], shortcut: 0, states: [], listModels: [] };
+  const calls = { specs: [], asked: [], opens: [], copied: [], layout: 0, theme: [], shortcut: 0, states: [], iconStates: [], patches: [], listModels: [] };
   let streamImpl = overrides.stream || defaultStream;
   const client = {
     async *stream(spec, options) {
@@ -75,6 +75,9 @@ function createHarness(overrides = {}) {
     store, prefs, secrets, attachments, client, clipboard,
     askUI: (question) => { calls.asked.push(question); return askImpl(question); },
     onState: (snapshot) => { calls.states.push(snapshot); },
+    canBroadcast: overrides.canBroadcast || null,
+    onIconState: (snapshot) => { calls.iconStates.push(snapshot); },
+    onPatch: overrides.onPatch ? (patch) => { calls.patches.push(patch); } : null,
     onOpenSettings: (tab) => { calls.opens.push(tab ?? null); },
     onThemeChange: (theme) => { calls.theme.push(theme); },
     onShortcutChange: () => { calls.shortcut += 1; },
@@ -725,6 +728,103 @@ test('默认模型自动切换：内置默认模型没配密钥时，保存自�
     // 再给 DeepSeek 保存密钥，默认模型仍然保持在已可用的自定义模型上
     await state.saveProvider({ ...state.providers.find((item) => item.id === 'deepseek') }, 'sk-test', false);
     assert.equal(state.models.find((item) => item.isDefault).id, 'custom-m');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('长时运行：窗口全部收起时不构造全量快照，只推图标需要的字段', async () => {
+  let visible = true;
+  const h = createHarness({ canBroadcast: () => visible });
+  try {
+    const { state, calls } = h;
+    await state.load();
+    const statesWhenVisible = calls.states.length;
+    assert.ok(statesWhenVisible > 0, '窗口可见时应推送完整快照');
+    assert.ok(calls.states[calls.states.length - 1].messages, '完整快照包含消息列表');
+
+    // 窗口收起（后台挂机）：不再构造全量快照，只推图标状态
+    visible = false;
+    calls.states.length = 0;
+    calls.iconStates.length = 0;
+    state.emit();
+    assert.equal(calls.states.length, 0, '不可见时不应推送完整快照');
+    assert.equal(calls.iconStates.length, 1, '仍应更新悬浮图标');
+    assert.deepEqual(Object.keys(calls.iconStates[0]).sort(), ['iconLocked', 'isCurrentGenerating', 'isGenerating', 'theme']);
+
+    // 后台生成时同样只推图标，且能看到「生成中」
+    state.setDraft('后台挂机时发一条');
+    await state.send();
+    await finish(state);
+    assert.ok(calls.iconStates.some((item) => item.isGenerating === true), '后台生成时图标应显示生成中');
+    assert.equal(calls.states.length, 0, '后台生成期间不应推送完整快照');
+
+    // 窗口重新显示后恢复正常推送
+    visible = true;
+    state.emit();
+    assert.equal(calls.states.length, 1);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('长时运行：已同意发送的地址记录去重并封顶', async () => {
+  const h = createHarness();
+  try {
+    const { state, prefs } = h;
+    await state.load();
+    // 反复对同一地址同意：记录不重复
+    for (let i = 0; i < 3; i += 1) {
+      prefs.set('approvedEndpoints', []);
+      assert.equal(await state.confirmSending({ id: 'p1', name: 'P', baseURL: 'https://a.example.com/v1' }), true);
+    }
+    assert.deepEqual(prefs.get('approvedEndpoints'), ['p1|https://a.example.com/v1']);
+
+    // 大量不同地址：只保留最近 64 条，不会无限膨胀
+    prefs.set('approvedEndpoints', []);
+    for (let i = 0; i < 80; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await state.confirmSending({ id: 'p', name: 'P', baseURL: `https://h${i}.example.com/v1` });
+    }
+    const approved = prefs.get('approvedEndpoints');
+    assert.equal(approved.length, 64);
+    assert.equal(approved[approved.length - 1], 'p|https://h79.example.com/v1');
+    assert.ok(!approved.includes('p|https://h0.example.com/v1'), '最早的记录应被淘汰');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('长时运行：流式生成期间只推补丁，不重发全量快照', async () => {
+  const h = createHarness({
+    onPatch: () => {},
+    stream: async function* slowStream(spec, { signal } = {}) {
+      void spec; void signal;
+      for (let i = 0; i < 30; i += 1) {
+        yield { type: 'text', value: `片段${i} ` };
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      yield { type: 'finish', value: 'stop' };
+      yield { type: 'done' };
+    },
+  });
+  try {
+    const { state, calls } = h;
+    await state.load();
+    calls.states.length = 0;
+    calls.patches.length = 0;
+    state.setDraft('流式补丁测试');
+    await state.send();
+    await finish(state);
+
+    assert.ok(calls.patches.length >= 3, `流式期间应推送补丁，实际 ${calls.patches.length}`);
+    assert.ok(calls.patches.every((patch) => patch.message && patch.message.role === 'assistant'), '补丁只带正在生成的回答');
+    assert.ok(calls.patches.every((patch) => Number.isFinite(patch.seq)), '补丁带序号用于丢弃过期帧');
+    assert.ok(calls.states.length <= 6, `全量快照只应在开始与结束时推送，实际 ${calls.states.length}`);
+
+    const avg = (list) => list.reduce((sum, item) => sum + JSON.stringify(item).length, 0) / Math.max(1, list.length);
+    assert.ok(avg(calls.patches) < avg(calls.states), '单帧补丁应明显小于全量快照');
   } finally {
     await h.cleanup();
   }

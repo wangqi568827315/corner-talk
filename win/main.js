@@ -191,6 +191,10 @@ function bootstrap() {
       dialogs,
       askUI: (question) => coordinator.askChat(question),
       onState: (snapshot) => coordinator?.broadcastState(snapshot),
+      // 聊天窗与设置窗都收起时不构造全量快照，只推图标状态（长时间挂机的关键）。
+      canBroadcast: () => Boolean(coordinator && coordinator.hasVisibleConsumers()),
+      onIconState: () => coordinator?.sendIconState(),
+      onPatch: (patch) => coordinator?.broadcastPatch(patch),
       onOpenSettings: (tab) => coordinator?.openSettings(tab),
       onHide: () => coordinator?.hideChat(),
       onShortcutChange: () => coordinator?.registerShortcut(),

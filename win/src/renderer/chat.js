@@ -28,12 +28,20 @@
   let prev = {
     selectedID: null, focusRequest: -1, searchFocusRequest: 0, modelMenuRequest: 0,
     messageCount: -1, lastLen: 0, draft: '', notice: '', welcomeSig: '', sidebarSig: '', stripSig: '',
-    toolbarHTML: '', footerText: '',
+    toolbarHTML: '', footerText: '', modelBarSig: '', modelMenuSig: '', seq: 0,
   };
   let stickToBottom = true;
   const reasoningOverride = new Map();
   let contextMenuEl = null;
   let modalCleanup = null;
+  // 是否已向主进程上报「弹窗打开中」（避免重复加减计数）。
+  let modalNotified = false;
+
+  function notifyModal(open) {
+    if (modalNotified === open) return;
+    modalNotified = open;
+    try { api.chat.modal(open); } catch { /* 忽略 */ }
+  }
 
   // 斜杠指令浮层（纯界面状态）
   let slashMatches = [];
@@ -61,6 +69,9 @@
 
   // ================= 主入口：状态推送 =================
   function applyState(snapshot) {
+    // 已经落后于补丁的旧快照直接丢弃，避免界面回退。
+    if (snapshot && snapshot.seq && prev.seq && snapshot.seq < prev.seq) return;
+    if (snapshot && snapshot.seq) prev.seq = snapshot.seq;
     const before = state;
     const prevCount = prev.messageCount;
     const prevSelected = prev.selectedID;
@@ -91,6 +102,35 @@
   }
 
   api.onState(applyState);
+  // 流式生成期间主进程只推「正在生成的那条消息」补丁，不必每 40ms 重发整个会话与消息列表。
+  api.onPatch((patch) => {
+    if (!state || !patch || !patch.message) return;
+    if (patch.seq && prev.seq && patch.seq <= prev.seq) return; // 过期补丁
+    if (patch.seq) prev.seq = patch.seq;
+    const index = state.messages.findIndex((item) => item.id === patch.message.id);
+    const messages = state.messages.slice();
+    if (index >= 0) messages[index] = patch.message;
+    else messages.push(patch.message);
+    state = {
+      ...state,
+      messages,
+      contextUsage: patch.contextUsage || state.contextUsage,
+      activeConversationID: patch.activeConversationID ?? state.activeConversationID,
+      isGenerating: patch.isGenerating ?? state.isGenerating,
+      isCurrentGenerating: patch.isCurrentGenerating ?? state.isCurrentGenerating,
+    };
+    renderHeader();
+    renderModelBar();
+    renderContent();
+    renderNotice();
+    renderComposer();
+    renderFooter();
+    const last = state.messages[state.messages.length - 1];
+    const lastLen = last ? (last.content || '').length + (last.reasoning || '').length : 0;
+    handleScroll(prev.messageCount, prev.selectedID, prev.lastLen, lastLen);
+    prev.messageCount = state.messages.length;
+    prev.lastLen = lastLen;
+  });
   // 启动时主动拉一次，避免主进程在渲染层注册监听之前推送的那一帧被漏掉（表现为界面空白）。
   invoke('ui:getState').then((result) => {
     if (!state && result && result.ok && result.data) applyState(result.data);
@@ -138,19 +178,37 @@
     const model = state.selectedModel;
     const info = availabilityOf(model);
     const unusable = Boolean(model) && !info.usable;
-    els.btnModel.innerHTML = `<span class="dot"></span><span class="model-name">${esc(model ? model.name : '选择模型')}</span>`
-      + (unusable ? `<span class="warn">${icon('info', 10)}</span>` : '')
-      + (model && model.supportsVision ? `<span class="eye">${icon('eye', 9)}</span>` : '')
-      + `<span class="chev">${icon('chevron-down', 9)}</span>`;
-    els.btnModel.classList.toggle('warn', unusable);
-    els.btnModel.title = unusable ? `${UNAVAILABLE_TEXT[info.reason] || '不可用'}：点击查看原因或一键修复` : '切换模型（Ctrl+M）';
-    els.btnModel.disabled = state.isCurrentGenerating;
-    els.convTitle.textContent = state.messages.length === 0 ? '一段新的开始' : (state.selectedConversation?.title || '');
+    // 流式生成期间状态每 40ms 推一次：签名没变就不重建 DOM，
+    // 否则按下与松开之间按钮被替换，click 会丢（表现为「点了没反应」）。
+    const sig = JSON.stringify([
+      model ? model.id : null, model ? model.name : null, model ? model.supportsVision : null,
+      unusable, info.reason, state.isCurrentGenerating, state.messages.length === 0,
+      state.selectedConversation ? state.selectedConversation.title : '',
+    ]);
+    if (sig !== prev.modelBarSig) {
+      prev.modelBarSig = sig;
+      els.btnModel.innerHTML = `<span class="dot"></span><span class="model-name">${esc(model ? model.name : '选择模型')}</span>`
+        + (unusable ? `<span class="warn">${icon('info', 10)}</span>` : '')
+        + (model && model.supportsVision ? `<span class="eye">${icon('eye', 9)}</span>` : '')
+        + `<span class="chev">${icon('chevron-down', 9)}</span>`;
+      els.btnModel.classList.toggle('warn', unusable);
+      els.btnModel.title = unusable ? `${UNAVAILABLE_TEXT[info.reason] || '不可用'}：点击查看原因或一键修复` : '切换模型（Ctrl+M）';
+      els.btnModel.disabled = state.isCurrentGenerating;
+      els.convTitle.textContent = state.messages.length === 0 ? '一段新的开始' : (state.selectedConversation?.title || '');
+    }
     if (!els.modelMenu.classList.contains('hidden')) renderModelMenu();
   }
 
   function renderModelMenu() {
     const selectedID = state.selectedModel?.id;
+    const menuSig = JSON.stringify([
+      selectedID, state.isCurrentGenerating,
+      state.models.map((model) => [model.id, model.name, model.enabled, model.supportsVision]),
+      state.providers.map((provider) => [provider.id, provider.enabled]),
+      state.modelAvailability,
+    ]);
+    if (menuSig === prev.modelMenuSig) return;
+    prev.modelMenuSig = menuSig;
     const rows = state.models.map((model) => {
       const info = availabilityOf(model);
       if (info.usable) {
@@ -697,6 +755,8 @@
     }
     els.modalLayer.innerHTML = `<div class="backdrop">${innerHTML}</div>`;
     modalCleanup = typeof options.onClose === 'function' ? options.onClose : null;
+    // 弹窗期间禁止「点外部自动收起」：窗口一收，弹窗跟着消失，主进程的询问就永远等不到答复。
+    notifyModal(true);
     const backdrop = els.modalLayer.querySelector('.backdrop');
     backdrop.addEventListener('pointerdown', (event) => {
       if (event.target === backdrop && backdrop.dataset.dismissable === '1') closeModal();
@@ -710,6 +770,7 @@
     const cleanup = modalCleanup;
     modalCleanup = null;
     els.modalLayer.innerHTML = '';
+    notifyModal(false);
     if (cleanup) {
       try { cleanup(); } catch { /* 忽略 */ }
     }

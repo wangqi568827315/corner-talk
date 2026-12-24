@@ -230,3 +230,43 @@ test('makeSnippet 截断上下文并加省略号', () => {
   assert.equal(makeSnippet('短内容', '不存在'), '短内容');
   assert.equal(makeSnippet('', 'x'), '');
 });
+
+test('长时运行：同一 SQL 只准备一次语句，重复读写结果一致', () => {
+  const file = tempFile('chat.sqlite');
+  let store = null;
+  try {
+    store = new ChatStore({ path: file });
+    const conversation = {
+      id: 'conv-1', title: '缓存测试', modelID: 'deepseek-flash', draft: '',
+      createdAt: new Date(), updatedAt: new Date(), isPinned: false, thinkingEnabled: false,
+    };
+    store.saveConversation(conversation);
+    const message = {
+      id: 'm1', conversationID: 'conv-1', turnID: 't1', role: 'user', content: '你好',
+      reasoning: '', status: 'complete', providerID: 'deepseek', modelID: 'deepseek-flash',
+      actualModel: 'deepseek-chat', createdAt: new Date(), error: null, finishReason: 'stop',
+      totalTokens: 3, attachments: [], serverToolCalls: [], annotations: [],
+    };
+    const round = (i) => {
+      store.saveDraft(`草稿 ${i}`, 'conv-1');
+      store.saveMessage(message);
+      store.snapshot();
+      store.messages('conv-1');
+      store.searchConversations('你好');
+    };
+    round(0);
+    const cached = store.statements.size;
+    assert.ok(cached > 0, '首次执行后应有缓存语句');
+    for (let i = 1; i <= 30; i += 1) round(i);
+    assert.equal(store.statements.size, cached, '重复 30 轮相同操作不应继续新增语句');
+    assert.equal(store.messages('conv-1').length, 1);
+    assert.equal(store.snapshot().conversations.find((item) => item.id === 'conv-1').draft, '草稿 30');
+
+    store.close();
+    assert.equal(store.statements.size, 0, '关闭时清空语句缓存');
+    store = null;
+  } finally {
+    if (store) store.close();
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+});
